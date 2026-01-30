@@ -1,0 +1,90 @@
+{
+  "expo": {
+    "name": "CuraVox",
+    "slug": "curavox-mobile",
+    "scheme": "curavox",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#667eea"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.curavox.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Scan medicine labels to identify medications",
+        "NSPhotoLibraryUsageDescription": "Select medicine photos from your gallery",
+        "NSMicrophoneUsageDescription": "Use voice commands for hands-free operation",
+        "NSSpeechRecognitionUsageDescription": "Convert speech to text for voice commands"
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#667eea"
+      },
+      "package": "com.curavox.mobile",
+      "permissions": [
+        "CAMERA",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE",
+        "RECORD_AUDIO",
+        "READ_MEDIA_IMAGES",
+        "READ_MEDIA_VIDEO",
+        "READ_MEDIA_AUDIO"
+      ],
+      "usesCleartextTraffic": true,
+      "statusBar": {
+        "hidden": true
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "server",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow CuraVox to scan medicine labels"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow CuraVox to access your photos"
+        }
+      ],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Allow CuraVox to access your photos.",
+          "savePhotosPermission": "Allow CuraVox to save photos.",
+          "isAccessMediaLocationEnabled": true
+        }
+      ],
+      "expo-font",
+      "expo-web-browser",
+      "@react-native-community/datetimepicker"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "router": {
+        "origin": false
+      },
+      "eas": {
+        "projectId": "your-project-id"
+      },
+      "EXPO_PUBLIC_BACKEND_URL": "http://192.168.31.225:8001"
+    }
+  }
+}
