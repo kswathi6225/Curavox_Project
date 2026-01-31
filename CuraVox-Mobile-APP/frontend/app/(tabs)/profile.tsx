@@ -193,6 +193,15 @@ export default function ProfileScreen() {
             <View style={styles.divider} />
 
             <View style={styles.fieldGroup}>
+              <Text style={styles.label}>Gender</Text>
+              {editing ? (
+                <TextInput style={styles.input} value={gender} onChangeText={setGender} placeholder="Male / Female" />
+              ) : (
+                <Text style={styles.value}>{gender || 'Not provided'}</Text>
+              )}
+            </View>
+
+            <View style={styles.fieldGroup}>
               <Text style={styles.label}>Address</Text>
               {editing ? (
                 <TextInput style={styles.input} value={address} onChangeText={setAddress} placeholder="123 Main St, City" multiline />

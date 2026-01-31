@@ -13,58 +13,76 @@ const METERING_THRESHOLD = -35; // dB (Balanced sensitivity)
 const SILENCE_DURATION = 1200;   // ms of silence to trigger "Send" (Snappier)
 const MIN_RECORD_DURATION = 1000; // ms minimum to avoid noise triggers
 
-const speakText = (text: string, onDone?: () => void) => {
-    // Strip command tags if any leak through (though we handle them in logic)
-    const cleanText = text.replace(/\[COMMAND:.*?\]/g, "").trim();
-
-    if (!cleanText) {
-        if (onDone) onDone();
-        return;
-    }
-
-    const phoneticText = cleanText
-        .replace(/Dr\./g, "Doctor")
-        .replace(/CuraVox/g, "Kyu-ra-vox");
-
-    Speech.speak(phoneticText, {
-        pitch: 1.0,
-        rate: 0.9,
-        onDone: onDone,
-        onStopped: onDone, // Handle interruption
-        onError: onDone
-    });
-};
+// Mounted Ref (Global fallback not ideal, moving to component)
 
 export default function ConsultationScreen() {
     const router = useRouter();
-    const [status, setStatus] = useState("Initializing...");
-    const [recording, setRecording] = useState<Audio.Recording | null>(null);
+    const isMounted = useRef(true);
     const [isListening, setIsListening] = useState(false);
-    const [isSpeakingToUser, setIsSpeakingToUser] = useState(false); // AI is speaking
+    const [isSpeakingToUser, setIsSpeakingToUser] = useState(false);
+    const [status, setStatus] = useState("Initializing...");
+    const [pulseAnim] = useState(new Animated.Value(1));
+    const animationRef = useRef<Animated.CompositeAnimation | null>(null);
+    const recordingRef = useRef<Audio.Recording | null>(null);
+    const silenceTimer = useRef<any>(null);
+    const lastAudioLevel = useRef<number>(-160);
+    const isStopping = useRef(false);
+    const hasSpoken = useRef(false);
+    const startTime = useRef(0);
+    const lastVoiceTime = useRef(0);
+    const [recording, setRecording] = useState<Audio.Recording | null>(null);
 
-    // VAD State Refs (avoid re-renders for high-frequency updates)
-    const lastVoiceTime = useRef<number>(0);
-    const hasSpoken = useRef<boolean>(false);
-    const silenceTimer = useRef<NodeJS.Timeout | null>(null);
-    const startTime = useRef<number>(0);
-    const isStopping = useRef<boolean>(false); // Prevent race conditions
-    const recordingRef = useRef<Audio.Recording | null>(null); // REF for Hardware Access
 
-    // Animations
-    const pulseAnim = useRef(new Animated.Value(1)).current;
+    const speakText = (text: string, onDone?: () => void) => {
+        if (!isMounted.current) return; // Prevent Zombie Speech
+
+        // Filter out annoyance errors (Backend Fallbacks)
+        if (text.toLowerCase().includes("unable to process voice") || text.includes("send text ai consultation")) {
+            // Silently fail or just log
+            console.log("Silenced Error Speech:", text);
+            if (onDone) onDone();
+            return;
+        }
+
+        // Strip command tags if any leak through (though we handle them in logic)
+        const cleanText = text.replace(/\[COMMAND:.*?\]/g, "").trim();
+
+        if (!cleanText) {
+            if (onDone) onDone();
+            return;
+        }
+
+        const phoneticText = cleanText
+            .replace(/Dr\./g, "Doctor")
+            .replace(/CuraVox/g, "Kyu-ra-vox");
+
+        Speech.speak(phoneticText, {
+            pitch: 1.0,
+            rate: 0.9,
+            onDone: onDone,
+            onStopped: onDone, // Handle interruption
+            onError: onDone
+        });
+    };
 
     // ---------------- LIFECYCLE ----------------
     useEffect(() => {
+        isMounted.current = true;
         setupAudio();
         // Initial Greeting
         const greeting = "Hello! I am Dr. CuraVox. I am listening.";
         setIsSpeakingToUser(true);
         speakText(greeting, () => {
-            setIsSpeakingToUser(false);
-            startListeningLoop(); // Start listening after greeting
+            if (isMounted.current) {
+                setIsSpeakingToUser(false);
+                startListeningLoop();
+            }
         });
 
-        return () => stopAll();
+        return () => {
+            isMounted.current = false;
+            stopAll();
+        };
     }, []);
 
     // Pulse Animation Logic

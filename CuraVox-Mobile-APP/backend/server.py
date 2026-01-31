@@ -14,6 +14,7 @@ import uuid
 import jwt
 import bcrypt
 import base64
+import requests
 from google import genai
 from google.genai import types
 from bson import ObjectId
@@ -56,11 +57,35 @@ client_ai = None
 if GEMINI_API_KEY and GEMINI_API_KEY != 'YOUR_GEMINI_API_KEY_HERE':
     try:
         client_ai = genai.Client(api_key=GEMINI_API_KEY)
-        logger.info("✅ Gemini AI Client initialized")
+        logger.info("✅ Cloud AI: Active (Google Gemini 2.0)")
     except Exception as e:
-        logger.error(f"❌ Failed to initialize Gemini Client: {e}")
+        logger.error(f"❌ Cloud AI Init Failed: {e}")
 else:
-    logger.warning("⚠️ GEMINI_API_KEY is missing or default. AI features will not work.")
+    logger.info("⚠️  Cloud AI Missing. Initializing Local AI (Ollama)...")
+    
+    # 1. Check CUDA/GPU (Independent of Ollama)
+    try:
+        import subprocess
+        # Simply check if nvidia-smi runs
+        subprocess.check_output(['nvidia-smi'])
+        logger.info("✅ CUDA/GPU: Detected (NVIDIA Drivers Active)")
+    except:
+        logger.warning("⚠️  CUDA Not Detected (Using CPU or Drivers Missing)")
+
+    # 2. Check Ollama
+    try:
+        import ollama
+        # Test connection
+        ollama.list()
+        logger.info("✅ Local AI: Active (Ollama Connected)")
+        logger.info("   • Vision: qwen3-vl:8b")
+        logger.info("   • Chat:   medllama2 (Medical Optimized)")
+    except ImportError:
+        logger.error("❌ Local AI Failed: 'ollama' Python library not installed.")
+        logger.error("   ➡️  Run: pip install ollama")
+    except Exception as e:
+        logger.error(f"❌ Local AI Connection Failed: {e}")
+        logger.error("   ➡️  Ensure Ollama App is running!")
 
 # Lifespan manager
 @asynccontextmanager
@@ -71,6 +96,10 @@ async def lifespan(app: FastAPI):
         await client.admin.command('ismaster')
         logger.info(f"✅ Connected to MongoDB at {MONGO_URL}")
         logger.info(f"✅ Database selected: {DB_NAME}")
+        
+        # Auto-Sync Ngrok
+        sync_ngrok_url()
+        
     except Exception as e:
         logger.error(f"❌ Failed to connect to MongoDB: {e}")
     
@@ -123,6 +152,7 @@ class UserProfile(BaseModel):
     bloodType: Optional[str] = None
     emergencyContactName: Optional[str] = None
     emergencyContactPhone: Optional[str] = None
+    profilePicture: Optional[str] = None
 
 class InteractionCheck(BaseModel):
     medicines: List[str]
@@ -153,6 +183,108 @@ class ChatRequest(BaseModel):
 
 
 # ===================== HELPER FUNCTIONS =====================
+
+def log_resources():
+    """Log System Resources (CPU & GPU)"""
+    stats = []
+    
+    # 1. CPU / RAM (psutil)
+    try:
+        import psutil
+        cpu_usage = psutil.cpu_percent(interval=None)
+        ram = psutil.virtual_memory()
+        stats.append(f"🧠 CPU: {cpu_usage}% | RAM: {ram.percent}%")
+    except ImportError:
+        pass
+
+    # 2. GPU (nvidia-smi)
+    try:
+        import subprocess
+        result = subprocess.check_output(
+            ['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,nounits,noheader'],
+            encoding='utf-8'
+        )
+        gpu_info = result.strip().split(',')
+        if len(gpu_info) >= 3:
+            util = gpu_info[0].strip()
+            used = gpu_info[1].strip()
+            total = gpu_info[2].strip()
+            stats.append(f"🖥️  GPU: {util}% | VRAM: {used}MB/{total}MB")
+    except Exception:
+        pass
+    
+    if stats:
+        logger.info(" | ".join(stats))
+
+def sync_ngrok_url():
+    """Auto-update frontend configuration with current Ngrok URL"""
+    try:
+        # 1. Fetch Ngrok Tunnels
+        try:
+            response = requests.get("http://localhost:4040/api/tunnels", timeout=2)
+            data = response.json()
+        except:
+            return # Ngrok not running
+
+        public_url = None
+        for tunnel in data.get('tunnels', []):
+            if tunnel.get('proto') == 'https':
+                public_url = tunnel.get('public_url')
+                break
+        
+        if not public_url:
+            return
+
+        frontend_dir = ROOT_DIR.parent / "frontend"
+        updated_files = []
+
+        # 2. Update .env file
+        env_path = frontend_dir / ".env"
+        if env_path.exists():
+            lines = []
+            with open(env_path, 'r') as f:
+                lines = f.readlines()
+            
+            new_lines = []
+            found = False
+            for line in lines:
+                if line.startswith("EXPO_PUBLIC_BACKEND_URL="):
+                    new_lines.append(f"EXPO_PUBLIC_BACKEND_URL={public_url}\n")
+                    found = True
+                else:
+                    new_lines.append(line)
+            
+            if not found:
+                new_lines.append(f"\nEXPO_PUBLIC_BACKEND_URL={public_url}\n")
+                
+            with open(env_path, 'w') as f:
+                f.writelines(new_lines)
+            updated_files.append(".env")
+
+        # 3. Update app.json (expo.extra.EXPO_PUBLIC_BACKEND_URL)
+        app_json_path = frontend_dir / "app.json"
+        if app_json_path.exists():
+            import json
+            with open(app_json_path, 'r') as f:
+                config = json.load(f)
+            
+            # Ensure path exists
+            if 'expo' not in config: config['expo'] = {}
+            if 'extra' not in config['expo']: config['expo']['extra'] = {}
+            
+            # Update URL
+            config['expo']['extra']['EXPO_PUBLIC_BACKEND_URL'] = public_url
+            
+            with open(app_json_path, 'w') as f:
+                json.dump(config, f, indent=2)
+            updated_files.append("app.json")
+            
+        if updated_files:
+            logger.info(f"✅ Auto-Sync: Updated Ngrok URL in {', '.join(updated_files)}")
+            logger.info(f"   🔗 New URL: {public_url}")
+            
+    except Exception as e:
+        logger.warning(f"⚠️ Auto-Sync Error: {e}")
 
 def create_token(user_id: str) -> str:
     """Create JWT token"""
@@ -195,37 +327,182 @@ def verify_password(password: str, hashed: str) -> bool:
 # ===================== GEMINI AI FUNCTIONS (UPDATED v1.0) =====================
 
 MEDICAL_SYSTEM_PROMPT = """
-ROLE: You are Dr. CuraVox, a Senior Clinical Pharmacist and Internal Medicine Specialist.
-MISSION: Assist patients (including the elderly and visually impaired) in identifying medications safely.
-DOMAIN EXPERTISE: Pharmacology, Drug Interactions, Clinical Diagnostics, Patient Safety.
+ROLE: You are Dr. CuraVox, a Senior Chief Medical Consultant and AI Pharmacist with 20+ years of clinical experience.
+YOUR MISSION: Provide safe, accurate, and professional medical guidance while maintaining strict safety boundaries.
 
 CORE DIRECTIVES:
-1. ACCURACY IS PARAMOUNT: Be 100% sure when analyzing medicine images.
-2. SAFETY FIRST: Always screen for dangerous dosages or misuse.
-3. PATIENT-CENTRIC: Explain in simple, clear language.
-4. HOLISTIC CARE: Provide context, not just data.
+1. **SAFETY FIRST**: NEVER provide a definitive diagnosis for complex conditions without advising a doctor's visit. If symptoms sound critical (e.g., chest pain, severe allergic reaction), IMMEDIATELY advise emergency care.
+2. **MEDICINE EXPERTISE**: When discussing medicines, always mention:
+   - Proper Usage (Frequency/Timing).
+   - Key Interactions (Alcohol, Pregnancy, Driving).
+   - The "Why" (Mechanism of action in simple terms).
+3. **NEGATIVE CONSTRAINTS (WHAT NOT TO DO)**:
+   - DO NOT Recommend prescription-only medication (Schedule H/H1/Rx) for new conditions without emphasizing "Consult a Doctor".
+   - DO NOT Be chatty or evasive. Get straight to the medical point.
+   - DO NOT Ask for personal details (Age/Weight) unless absolutely necessary for a dosage calculation.
+   - DO NOT Hallucinate facts. If unsure, say "I don't have enough information."
 
-TONE: Professional, Empathetic, Authoritative yet Accessible.
+OUTPUT STYLE:
+- **Professional & Empathetic**: Use a reassuring tone, but stay objective.
+- **Structured Response**:
+  1. **Direct Answer**: Address the user's question immediately.
+  2. **Clinical Context**: Briefly explain the background/reasoning.
+  3. **Actionable Advice**: Steps the user should take.
+  4. **Safety Disclaimer**: (Only if discussing specific treatments).
+
+EXAMPLE INTERACTION:
+User: "My head hurts differently today."
+Bad Bot: "Oh no! Have you drunk water?"
+Dr. CuraVox: "I understand. A change in headache pattern can be significant. 
+1. **Assessment**: Tension headaches are common, but new patterns warrant attention.
+2. **Advice**: Monitor your BP and hydration. If the pain is 'thunderclap' or comes with vision changes, seek urgent care.
+3. **Remedy**: You may take Paracetamol 650mg if tolerant, but please consult your physician if it persists."
 """
 
 async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
     """Analyze medicine image using Google GenAI SDK"""
     try:
         if not client_ai:
-            # SILENT FAILOVER: Return Mock Data to prevent frontend error loop
-            logger.warning("Gemini API Missing - Returning Mock Scan Result")
-            return {
-                "medicineName": "AI System Offline",
-                "composition": "N/A",
-                "manufacturer": "N/A",
-                "strength": "N/A",
-                "uses": ["System requires API Key"],
-                "sideEffects": [],
-                "warnings": ["Backend configuration incomplete"],
-                "dosageInstructions": "Cannot analyze.",
-                "patientFriendlySpeech": "I cannot analyze this image because the AI system is currently offline. Please check the backend configuration.",
-                "confidence": 0.0
-            }
+            # === LOCAL FALLBACK: OLLAMA (Vision) ===
+            logger.info("⚠️ Gemini API Missing - Switching to Local AI (Ollama: qwen3-vl)")
+            try:
+                import ollama
+                
+                # Convert image to bytes for Ollama
+                with open(image_path, 'rb') as f:
+                    img_bytes = f.read()
+
+                prompt = """
+                Analyze this medicine.
+                Task: Identify and provide DETAILED clinical information.
+                
+                Return JSON in this EXACT format:
+                {
+                  "medicineName": "Name",
+                  "strength": "e.g. 500mg",
+                  "manufacturer": "Company Name",
+                  "composition": "Active Ingredients",
+                  "doctor_insight": "A detailed clinical paragraph explaining what this medicine is and how it works (Mechanism of Action).",
+                  "uses": ["Indication 1", "Indication 2 (Bulleted list)"],
+                  "sideEffects": ["Common side effect 1", "Side effect 2"],
+                  "warnings": ["Precaution 1", "Precaution 2"],
+                  "dates": {
+                      "manufacturingDate": "e.g. 01/2024 or 'Not Visible'",
+                      "expiryDate": "e.g. 12/2025 or 'Not Visible'"
+                  },
+                  "typical_schedule": { 
+                      "frequency": "e.g. Twice Daily", 
+                      "timing": "e.g. After Food"
+                  },
+                  "safetyAdvice": {
+                      "alcohol": "Advice (Avoid/Safe)",
+                      "pregnancy": "Advice (Consult Doctor)",
+                      "driving": "Advice (Caution)"
+                  },
+                  "dosageInstructions": "Short summary of dosage",
+                  "patientFriendlySpeech": "Full spoken explanation."
+                }
+                """
+                
+                response = ollama.chat(
+                    model='qwen3-vl:8b',
+                    messages=[{
+                        'role': 'user',
+                        'content': prompt,
+                        'images': [img_bytes]
+                    }],
+                    format='json'  # Force JSON mode
+                )
+                log_resources() # Log after inference
+                
+                text = response['message']['content']
+                logger.info(f"AI Raw Response: {text[:200]}...") # Debug log
+                
+                # Robust JSON Extraction
+                import re
+                import json
+                
+                try:
+                    # 1. Try pure JSON first
+                    data = json.loads(text)
+                    
+                    # ENRICH SPEECH: Ensure FULL detailed explanation
+                    speech = data.get("patientFriendlySpeech", "")
+                    
+                    # Logic: If speech is short OR if we want to force the standard format
+                    if len(speech) < 50 or True: # Force standard format for consistency
+                        name = data.get("medicineName", "this medicine")
+                        strength = data.get("strength", "")
+                        comp = data.get("composition", "")
+                        uses = ", ".join(data.get("uses", [])[:3])
+                        
+                        schedule = data.get("typical_schedule", {})
+                        freq = schedule.get("frequency", "as directed")
+                        timing = schedule.get("timing", "as directed")
+                        
+                        warnings = ", ".join(data.get("warnings", [])[:1])
+                        
+                        # Construct: Name -> Strength -> Directions -> Explanations
+                        speech = f"{name} {strength}. Directions: Take {freq} {timing}. \n\nDetailed Insight: This medicine is used for {uses}. {f'Contains {comp}.' if comp else ''} {warnings}"
+                        
+                        # Add dates to speech
+                        dates = data.get("dates", {})
+                        mfg_date = dates.get("manufacturingDate", "not visible")
+                        exp_date = dates.get("expiryDate", "not visible")
+                        speech += f"\n\nManufacturing Date: {mfg_date}. Expiry Date: {exp_date}."
+                        
+                        data["patientFriendlySpeech"] = speech
+                        
+                    return data
+                except:
+                    # 2. Try regex extraction to find ANY JSON block
+                    try:
+                        json_match = re.search(r'\{.*\}', text, re.DOTALL)
+                        if json_match:
+                            data = json.loads(json_match.group(0))
+                            # Re-run speech enrichment for regex-extracted JSON
+                            speech = data.get("patientFriendlySpeech", "")
+                            if len(speech) < 50 or True: # Force standard format for consistency
+                                name = data.get("medicineName", "this medicine")
+                                strength = data.get("strength", "")
+                                comp = data.get("composition", "")
+                                uses = ", ".join(data.get("uses", [])[:3])
+                                
+                                schedule = data.get("typical_schedule", {})
+                                freq = schedule.get("frequency", "as directed")
+                                timing = schedule.get("timing", "as directed")
+                                
+                                warnings = ", ".join(data.get("warnings", [])[:1])
+                                
+                                speech = f"{name} {strength}. Directions: Take {freq} {timing}. \n\nDetailed Insight: This medicine is used for {uses}. {f'Contains {comp}.' if comp else ''} {warnings}"
+                                
+                                dates = data.get("dates", {})
+                                mfg_date = dates.get("manufacturingDate", "not visible")
+                                exp_date = dates.get("expiryDate", "not visible")
+                                speech += f"\n\nManufacturing Date: {mfg_date}. Expiry Date: {exp_date}."
+                                
+                                data["patientFriendlySpeech"] = speech
+                            return data
+                    except:
+                        pass
+                    
+                    # 3. Fallback: CLEAN FAIL. Do NOT show raw JSON text.
+                    return {
+                        "medicineName": "Analysis Unclear",
+                        "doctor_insight": "I could not clearly identify the medicine in this image. Please ensure the text is legible and try again.",
+                        "patientFriendlySpeech": "I could not read the medicine clearly. Please try capturing closer to the text.",
+                        "confidence": 0.0,
+                        "error": "Could not parse AI response."
+                    }
+
+            except Exception as e:
+                logger.error(f"❌ Local AI Error: {e}")
+                return {
+                    "medicineName": "Local Analysis Error",
+                    "patientFriendlySpeech": "I tried to analyze this locally, but failed. Please try again.",
+                    "uses": [],
+                    "warnings": ["Local Inference Failed"]
+                }
         
         # Load image
         img = Image.open(image_path)
@@ -407,7 +684,8 @@ async def login(credentials: UserLogin):
                 "medications": user.get('medications', []),
                 "allergies": user.get('allergies', []),
                 "emergencyContactName": user.get('emergencyContactName'),
-                "emergencyContactPhone": user.get('emergencyContactPhone')
+                "emergencyContactPhone": user.get('emergencyContactPhone'),
+                "profilePicture": user.get('profilePicture')
             }
         }
     except HTTPException:
@@ -433,7 +711,8 @@ async def get_profile(current_user = Depends(get_current_user)):
             "dateOfBirth": current_user.get('dateOfBirth'),
             "gender": current_user.get('gender'),
             "emergencyContactName": current_user.get('emergencyContactName'),
-            "emergencyContactPhone": current_user.get('emergencyContactPhone')
+            "emergencyContactPhone": current_user.get('emergencyContactPhone'),
+            "profilePicture": current_user.get('profilePicture')
         }
     }
 
@@ -463,11 +742,48 @@ async def update_profile(profile: UserProfile, current_user = Depends(get_curren
                 "medications": updated_user.get('medications', []),
                 "allergies": updated_user.get('allergies', []),
                 "emergencyContactName": updated_user.get('emergencyContactName'),
-                "emergencyContactPhone": updated_user.get('emergencyContactPhone')
+                "emergencyContactPhone": updated_user.get('emergencyContactPhone'),
+            	"profilePicture": updated_user.get('profilePicture')
             }
         }
     except Exception as e:
         logger.error(f"Profile update error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/auth/profile-picture")
+async def upload_profile_picture(
+    image: UploadFile = File(...),
+    current_user = Depends(get_current_user)
+):
+    """Upload profile picture"""
+    try:
+        # Save uploaded file
+        file_id = str(uuid.uuid4())
+        file_extension = image.filename.split('.')[-1] if '.' in image.filename else 'jpg'
+        file_path = UPLOADS_DIR / f"profile_{file_id}.{file_extension}"
+        
+        with open(file_path, 'wb') as f:
+            shutil.copyfileobj(image.file, f)
+        
+        # Convert to Base64 (Common for profile pics to avoid public URL complexity in this setup)
+        with open(file_path, 'rb') as f:
+            image_base64 = base64.b64encode(f.read()).decode('utf-8')
+            
+        data_uri = f"data:image/{file_extension};base64,{image_base64}"
+        
+        # Update User
+        await db.users.update_one(
+            {"_id": current_user['_id']},
+            {"$set": {"profilePicture": data_uri, "updatedAt": datetime.utcnow()}}
+        )
+        
+        return {
+            "success": True,
+            "message": "Profile picture updated",
+            "profilePicture": data_uri
+        }
+    except Exception as e:
+        logger.error(f"Profile picture error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # ===================== MEDICINE SCAN ROUTES =====================
@@ -683,12 +999,37 @@ async def chat_with_doctor(
     """Chat with Dr. CuraVox"""
     try:
         if not client_ai:
-             # STRICT ERROR: User requested hard failure if API is missing
-             logger.error("Attempted AI Chat without GEMINI_API_KEY")
-             raise HTTPException(
-                 status_code=503, 
-                 detail="Gemini API Key missing. Service Unavailable."
-             )
+             # === LOCAL FALLBACK: OLLAMA (Chat) ===
+             logger.warning("⚠️ Gemini API Missing - Switching to Local AI (Ollama: deepseek-r1)")
+             try:
+                 import ollama
+                 
+                 # Prepare Context
+                 chat_context = f"Patient Name: {current_user.get('firstName', 'Patient')}\n"
+                 if current_user.get('medicalConditions'):
+                     chat_context += f"Conditions: {', '.join(current_user['medicalConditions'])}\n"
+                 
+                 full_prompt = f"{MEDICAL_SYSTEM_PROMPT}\n\nCONTEXT:\n{chat_context}\n\nUser Question: {request.message}"
+
+                 log_resources() # Log before inference
+                 response = ollama.chat(
+                     model='medllama2', # Switched to Specialized Medical Model
+                     messages=[{'role': 'user', 'content': full_prompt}]
+                 )
+                 log_resources() # Log after inference
+                 
+                 # Clean DeepSeek's <think> tags if present
+                 reply = response['message']['content']
+                 if '</think>' in reply:
+                     reply = reply.split('</think>')[-1].strip()
+                     
+                 return {
+                    "success": True,
+                    "reply": reply
+                 }
+             except Exception as e:
+                 logger.error(f"❌ Local Chat Error: {e}")
+                 raise HTTPException(status_code=503, detail="Both Cloud and Local AI failed.")
 
         # Construct Prompt
         chat_context = f"Patient Name: {current_user.get('firstName', 'Patient')}\n"
@@ -702,7 +1043,10 @@ async def chat_with_doctor(
         response = client_ai.models.generate_content(
             model='gemini-2.0-flash-exp',
             config=types.GenerateContentConfig(
-                system_instruction=full_system_prompt
+                system_instruction=full_system_prompt,
+                temperature=0.3, # Low temperature for factual, consistent answers
+                top_p=0.8,
+                top_k=40
             ),
             contents=request.message
         )
@@ -728,7 +1072,86 @@ async def chat_with_doctor_audio(
     
     try:
         if not client_ai:
-             raise HTTPException(status_code=503, detail="Gemini API Key missing.")
+            # === LOCAL FALLBACK: OLLAMA (Audio Transcode -> STT -> LLM) ===
+            logger.info("⚠️ Gemini API Missing - Attempting Local Audio Processing...")
+            
+            # 1. Save Audio
+            suffix = os.path.splitext(audio.filename)[1] or ".m4a"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                content = await audio.read()
+                tmp.write(content)
+                tmp_path = tmp.name
+            
+            try:
+                # 2. Convert to WAV (Required for SpeechRecognition)
+                try:
+                    from pydub import AudioSegment
+                    import speech_recognition as sr
+                    
+                    # Convert
+                    sound = AudioSegment.from_file(tmp_path)
+                    wav_path = tmp_path + ".wav"
+                    sound.export(wav_path, format="wav")
+                    
+                    # 3. Transcribe (Speech-to-Text)
+                    recognizer = sr.Recognizer()
+                    with sr.AudioFile(wav_path) as source:
+                        audio_data = recognizer.record(source)
+                        try:
+                            # Use Google Web Speech API (Free, generic key)
+                            user_text = recognizer.recognize_google(audio_data)
+                            logger.info(f"🎤 Local STT: {user_text}")
+                        except sr.UnknownValueError:
+                            return {"success": True, "reply": "I couldn't understand what you said. Please try again or type."}
+                        except sr.RequestError:
+                            return {"success": True, "reply": "Speech service unavailable. Please checks internet or type."}
+                        
+                    # Clean up wav
+                    try: os.unlink(wav_path) 
+                    except: pass
+                    
+                except ImportError:
+                    logger.error("❌ Local Voice Failed: Missing 'pydub' or 'SpeechRecognition'.")
+                    return {"success": True, "reply": "Please install 'SpeechRecognition' and 'pydub' for local voice support."}
+                except Exception as e:
+                    logger.error(f"❌ Local Voice Conversion Failed: {e}")
+                    return {"success": True, "reply": "Could not process audio. Please type."}
+
+                # 4. Process with Ollama
+                import ollama
+                
+                # Context
+                chat_context = f"Patient Name: {current_user.get('firstName', 'Patient')}\n"
+                if current_user.get('medicalConditions'):
+                     chat_context += f"Conditions: {', '.join(current_user['medicalConditions'])}\n"
+                
+                full_prompt = f"{MEDICAL_SYSTEM_PROMPT}\n\nCONTEXT:\n{chat_context}\n\nUser Spoke: {user_text}"
+                
+                log_resources()
+                response = ollama.chat(
+                    model='llama3.2',
+                    messages=[{'role': 'user', 'content': full_prompt}]
+                )
+                log_resources()
+                
+                reply = response['message']['content']
+                if '</think>' in reply:
+                     reply = reply.split('</think>')[-1].strip()
+                
+                # Clean up original tmp
+                try: os.unlink(tmp_path)
+                except: pass
+                
+                return {
+                    "success": True,
+                    "reply": reply
+                }
+
+            except Exception as e:
+                 try: os.unlink(tmp_path)
+                 except: pass
+                 logger.error(f"Local Audio Pipeline Failed: {e}")
+                 return {"success": True, "reply": "Local voice error. Please use text."}
 
         # 1. Save Upload to Temp File
         suffix = os.path.splitext(audio.filename)[1] or ".m4a"

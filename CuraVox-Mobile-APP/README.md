@@ -45,6 +45,27 @@ The backend handles AI processing and the database.
 
 ---
 
+## 🌍 Remote Access (Play from Anywhere)
+
+Want to let friends test the app from their house? Use **ngrok**!
+
+1.  **Download ngrok**: [ngrok.com/download](https://ngrok.com/download)
+2.  **Start Tunnel**:
+    Run this in a new terminal on your PC:
+    ```powershell
+    ngrok http 8001
+    ```
+3.  **Copy URL**: You will get a URL like `https://1a2b-3c4d.ngrok-free.app`.
+4.  **Update App**:
+    *   Open `frontend/app.json` (and `frontend/.env`).
+    *   Set `EXPO_PUBLIC_BACKEND_URL` to your **new ngrok URL**.
+    *   Example: `"EXPO_PUBLIC_BACKEND_URL": "https://1a2b-3c4d.ngrok-free.app"`
+5.  **Restart**: `npx expo start -c`
+
+**Note**: Your PC must stay ON and the backend (`python server.py`) must be running.
+
+---
+
 ## 📱 Step 2: Frontend Setup (Mobile App)
 
 1.  **Open a NEW Terminal** and navigate to the frontend:

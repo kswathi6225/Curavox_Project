@@ -84,7 +84,7 @@
       "eas": {
         "projectId": "your-project-id"
       },
-      "EXPO_PUBLIC_BACKEND_URL": "http://192.168.31.225:8001"
+      "EXPO_PUBLIC_BACKEND_URL": "https://b22ff61849fd.ngrok-free.app"
     }
   }
 }
