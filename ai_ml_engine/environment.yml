@@ -1,0 +1,36 @@
+name: curavox_ai
+channels:
+  - pytorch
+  - nvidia
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pytorch
+  - torchvision
+  - torchaudio
+  - pytorch-cuda=11.8
+  - numpy<2
+  - pandas
+  - scikit-learn
+  - scipy
+  - matplotlib
+  - seaborn
+  - pyyaml
+  - requests
+  - pillow
+  - pip:
+    - transformers>=4.21.0
+    - datasets>=2.4.0
+    - accelerate>=0.12.0
+    - nltk>=3.7
+    - spacy>=3.4.0
+    - opencv-python>=4.6.0
+    - tqdm>=4.64.0
+    - huggingface-hub>=0.10.0
+    - tokenizers>=0.12.0
+    - sentencepiece>=0.1.97
+    - jsonschema>=4.10.0
+    - psutil>=5.9.0
+    - python-dotenv>=0.19.0
+    - google-generativeai

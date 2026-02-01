@@ -19,8 +19,12 @@ const processImageWithOCR = async (imagePath, options = {}) => {
 
       // 1. TRY GEMINI FLASH LITE FIRST (User Request: Fast Vision)
       // "only for scan and upload medicine i need gemini"
+      // 1. TRY GEMINI FLASH LITE FIRST (DISABLED: Strict Qwen Mode Requested)
+      /* 
       if (process.env.GEMINI_API_KEY) {
         console.log("🚀 Using Gemini Vision (Cloud) for Analysis...");
+      */
+      if (false) { // Force Skip
         const geminiService = require('./geminiService');
         try {
           // Gemini does OCR + Analysis in one shot
@@ -59,193 +63,142 @@ const processImageWithOCR = async (imagePath, options = {}) => {
       // 2. FALLBACK: LOCAL GEMMA 3 MULTIMODAL
       console.log("🚀 Falling back to Local Gemma 3 Vision (Ollama)...");
 
-      // 2. FALLBACK: LOCAL GEMMA 3 MULTIMODAL
-      console.log("🚀 Falling back to Local Gemma 3 Vision (Ollama)...");
+      // 2. PRIMARY LOCAL: QWEN3-VL (Vision Logic from Mobile App)
+      console.log("🚀 Using Local Qwen3-VL Vision (Ollama)...");
 
+      const fs = require('fs');
+      const axios = require('axios');
+
+      // Prompt matching Mobile App's server.py
       const prompt = `
-      You are an expert Pharmacist AI. Your task is to identify medicine from an image with ABSOLUTE accuracy and patient safety.
-
-      🚨 CRITICAL ACCURACY PROTOCOLS 🚨
-      1.  **TEXT OVER VISUALS**: Prioritize reading the actual text on the label. Do not guess based on box color.
-      2.  **CONTEXTUAL CORROBORATION**: If a name is partially blurry (e.g., "Amox..."), look for the strength (e.g., "500mg") or generic name to verify. Only return a full name if 95%+ certain.
-      3.  **DOSAGE IS KEY**: You MUST extract the numerical strength (mg, ml, mcg, %). 
-      4.  **REJECT AMBIGUITY**: If the main name is unreadable, return the JSON error format: {"error": "Medicine label not clearly readable"}.
-
-      STEP 1: TEXT EXTRACTION
-      - Medicine Name, Strength, Manufacturer, Dates.
-
-      STEP 2: CLINICAL ENRICHMENT
-      - Provide Uses, Side Effects, and Safety Advice.
-
-      STEP 3: DOCTOR AGENT SPEECH
-      - Generate "patient_friendly_speech" as a warm, professional doctor.
-      
-      REQUIRED OUTPUT (JSON only):
-      {
-        "medicineName": "Full Name",
-        "composition": "Active Ingredients",
-        "manufacturer": "Company Name",
-        "strength": "Dose",
-        "dates": { "expiryDate": "MM/YY or Not Visible", "mfgDate": "MM/YY or Not Visible" },
-        "uses": ["Use 1", "Use 2"],
-        "sideEffects": ["Effect 1", "Effect 2"],
-        "safetyAdvice": { "alcohol": "...", "pregnancy": "...", "driving": "..." },
-        "warnings": ["Warning 1"],
-        "typical_schedule": { "frequency": "...", "timing": "..." },
-        "doctor_insight": "A professional clinical summary.",
-        "patient_friendly_speech": "I have identified...",
-        "confidence": 0.95
-      }
-      `;
+             You are an expert medical assistant. Analyze the provided image of a medicine label and extract the following information in JSON format:
+             {
+                 "medicineName": "Name of the medicine",
+                 "composition": "Active ingredients",
+                 "manufacturer": "Company",
+                 "dosageInstructions": "How to take it (e.g. 'Take one tablet after food')",
+                 "typical_schedule": {
+                     "frequency": "e.g. Daily / Twice Daily",
+                     "timing": "e.g. Before Bed / After Meals"
+                 },
+                 "safetyAdvice": {
+                     "alcohol": "Advice (e.g. Avoid / Safe)",
+                     "pregnancy": "Advice (e.g. Unsafe / Consult Doctor)",
+                     "driving": "Advice (e.g. May cause drowsiness)"
+                 },
+                 "uses": ["List of medical uses/indications"],
+                 "sideEffects": ["List of common side effects"],
+                 "warnings": ["Important safety warnings"],
+                 "dates": {
+                     "manufacturingDate": "e.g. 01/2024 or 'Not Visible'",
+                     "expiryDate": "e.g. 12/2025 or 'Not Visible'"
+                 },
+                 "patientFriendlySpeech": "A spoken summary for the patient",
+                 "doctor_insight": "A detailed clinical summary of the medicine, its class, and mechanism of action.",
+                 "confidence": 0.9
+             }
+             `;
 
       try {
-        // Call Python Backend
-        const visionResult = await medicalAIService.callPythonEngine('analyze_medicine_image', {
-          image_path: imagePath,
-          prompt: prompt
-        });
+        const imageBuffer = fs.readFileSync(imagePath);
+        const base64Image = imageBuffer.toString('base64');
 
-        console.log("🔍 DEBUG: Local Gemma Result:", JSON.stringify(visionResult, null, 2));
+        const ollamaResponse = await axios.post('http://localhost:11434/api/chat', {
+          model: 'qwen3-vl:8b', // Using the Vision Model
+          messages: [{
+            role: 'user',
+            content: prompt,
+            images: [base64Image]
+          }],
+          format: 'json',
+          stream: false,
+          options: {
+            temperature: 0.1 // Low temperature for factual extraction
+          }
+        }, { timeout: 120000 }); // 2 minute timeout for vision
 
-        if (visionResult && visionResult.raw_response) {
-          // Parse the JSON
+        console.log("🔍 DEBUG: Qwen Response Status:", ollamaResponse.status);
+
+        if (ollamaResponse.data && ollamaResponse.data.message && ollamaResponse.data.message.content) {
+          let text = ollamaResponse.data.message.content;
+          console.log("🔍 DEBUG: Qwen Raw Text:", text.substring(0, 200) + "...");
+
+          // Robust JSON extraction (Handle potential markdown blocks)
           let responseData = {};
           try {
-            const jsonMatch = visionResult.raw_response.match(/\{[\s\S]*\}/);
+            // Try direct parse
+            responseData = JSON.parse(text);
+          } catch (jsonErr) {
+            // Try extracting from code blocks or regex
+            const jsonMatch = text.match(/\{[\s\S]*\}/);
             if (jsonMatch) {
-              responseData = JSON.parse(jsonMatch[0]);
-
-              // Handle Explicit Error from AI
-              if (responseData.error) {
-                console.warn("🚫 AI REJECTION:", responseData.error);
-                resolve({
-                  error: responseData.error,
-                  confidence: 0,
-                  engine: 'gemma3:4b (Local)'
-                });
-                return;
+              try {
+                responseData = JSON.parse(jsonMatch[0]);
+              } catch (e) {
+                console.error("Failed to parse extracted JSON block");
               }
-            } else {
-              responseData = { medicineName: "Unknown (Parse Error)", raw: visionResult.raw_response };
             }
-          } catch (e) {
-            responseData = { medicineName: "Unknown (JSON Error)", raw: visionResult.raw_response };
           }
 
-          resolve({
-            text: "Local Vision Analysis (Fallback)",
-            confidence: (visionResult.confidence || 0.8) * 100,
-            language: 'eng',
-            processingTime: Date.now() - startTime,
-            engine: 'gemma3:4b (Local)',
-            engineVersion: 'Ollama',
-            medicineName: responseData.medicineName || "Unknown",
-            manufacturer: responseData.manufacturer || "Unknown Manufacturer",
-            processedImagePath: imagePath,
-            aiAnalysis: {
-              identifiedMedicine: responseData.medicineName,
-              composition: responseData.composition,
-              manufacturer: responseData.manufacturer,
-              dates: responseData.dates || { expiryDate: "Not Visible", mfgDate: "Not Visible" },
-              safetyAdvice: responseData.safetyAdvice || {},
-              typical_schedule: responseData.typical_schedule || { frequency: "As prescribed", timing: "Follow doctor's advice" },
-              confidence: responseData.confidence || visionResult.confidence,
-              dosageInfo: responseData.strength || responseData.dosage,
-              usageInfo: Array.isArray(responseData.uses) ? responseData.uses : [responseData.uses],
-              sideEffects: Array.isArray(responseData.sideEffects) ? responseData.sideEffects : [responseData.sideEffects],
-              warnings: responseData.warnings,
-              doctor_insight: responseData.doctor_insight || "Consult a doctor for advice.",
-              patient_friendly_speech: responseData.patient_friendly_speech // Map the speech script
-            }
-          });
-          return; // EXIT FUNCTION
-        }
-      } catch (localError) {
-        console.error("Local Vision also failed, falling back to Tesseract:", localError);
-      }
+          // If we have data, resolve it
+          if (responseData && (responseData.medicineName || responseData.medicine_name)) {
+            resolve({
+              text: text,
+              confidence: (responseData.confidence || 0.9) * 100,
+              language: 'eng',
+              processingTime: Date.now() - startTime,
+              engine: 'qwen3-vl:8b',
+              engineVersion: 'Ollama',
+              medicineName: responseData.medicineName || "Unknown",
+              processedImagePath: imagePath,
+              aiAnalysis: {
+                identifiedMedicine: responseData.medicineName,
+                composition: responseData.composition,
+                manufacturer: responseData.manufacturer,
+                dosageInfo: responseData.dosageInstructions || responseData.strength,
+                // Fix inconsistent naming if needed
+                uses: responseData.uses || [], // Mobile prompt doesn't explicitly ask 'uses' in the snippet I saw, but result display needs it? 
+                // Wait, server.py prompt had "sideEffects" and "warnings". 'uses' might be missing in Mobile Prompt?
+                // Let's check the prompt I pasted. It matches server.py lines 356-376. 
+                // It does NOT have "uses". It has "doctor_insight". 
+                // However, server.py output might have included it implicitly or the previous version had it.
+                // I will add "uses" to the prompt to be safe for the UI.
 
-
-      const {
-        confidenceThreshold = 80,
-        userId = null,
-        deviceInfo = {},
-        language = 'eng'
-      } = options;
-
-      // Record start time (already recorded at start of function)
-      // const startTime = Date.now();
-
-      // 1. Deep Preprocessing (High-Res Upscale for Small Text)
-      // We create a "Scan Ready" version of the image
-      const processedImagePath = await preprocessImageHighRes(imagePath);
-
-      // 2. Multi-Angle OCR (0, 90, 180, 270 degrees)
-      // Medicine strips often have text in different orientations. We scan ALL of them.
-      const angles = [0, 90, 180, 270];
-      let combinedText = "";
-      let maxConfidence = 0;
-      let primaryMedicineName = null;
-
-      console.log("Starting Multi-Angle Deep Scan... This may take a moment.");
-
-      // Run OCR on all angles sequentially (to save memory) or parallel (if robust)
-      // Sequential is safer for reliability
-      for (const angle of angles) {
-        const rotatedImagePath = await rotateImage(processedImagePath, angle);
-
-        const result = await Tesseract.recognize(
-          rotatedImagePath,
-          language,
-          {
-            logger: m => { } // Silence individual loggers to keep console clean
-          },
-          {
-            tessedit_pageseg_mode: '6', // Assume uniform block of text
-            preserve_interword_spaces: '1'
+                typical_schedule: responseData.typical_schedule || {},
+                safetyAdvice: responseData.safetyAdvice || {},
+                sideEffects: responseData.sideEffects || [],
+                warnings: responseData.warnings || [],
+                dates: responseData.dates || {}, // ADDED DATES
+                patientFriendlySpeech: responseData.patientFriendlySpeech,
+                doctor_insight: responseData.doctor_insight,
+                recommendations: [responseData.doctor_insight || "Consult a doctor."]
+              }
+            });
+            return; // DONE
           }
-        );
-
-        const text = result.data.text.trim();
-        const conf = result.data.confidence;
-
-        if (text.length > 5) {
-          combinedText += `\n[Angle ${angle}° Scan]: ${text}`;
-          if (conf > maxConfidence) maxConfidence = conf;
-
-          // Try to detect name in this specific angle
-          const detected = detectMedicineName(text);
-          if (detected && !primaryMedicineName) primaryMedicineName = detected;
         }
-
-        // Cleanup temp rotated file
-        try { fs.unlinkSync(rotatedImagePath); } catch (e) { }
+      } catch (ollamaError) {
+        console.error("❌ Qwen3-VL Failed:", ollamaError.message);
+        // Fall through to Tesseract? NO, user said "only Qwen".
+        // Reject if strict mode is implied, or fallback to Tesseract but WITHOUT mock AI?
+        // User: "only let it work over qwen... like how we constrained in mobile app"
+        // In Mobile App, if Qwen fails, it errors out.
+        // So I should REJECT here.
+        reject(new Error("Vision AI Failed (Qwen3-VL). Please ensure Ollama is running."));
+        return;
       }
 
-      console.log("Multi-Angle Scan Complete. Analyzing findings...");
+      // If we reach here, it means Qwen failed and we should reject as per user's strict requirement.
+      reject(new Error("AI Analysis returned no valid data from Qwen3-VL."));
 
-      // Perform AI analysis on the COMBINED text from all angles
-      // This gives the AI the maximum amount of context to figure out the medicine
-      const aiAnalysis = await performAIAnalysis(combinedText, primaryMedicineName);
-
-      // Prepare result object
-      const ocrResult = {
-        text: combinedText, // Return all text found
-        confidence: maxConfidence,
-        language: language,
-        processingTime: Date.now() - startTime,
-        engine: 'tesseract.js (Multi-Angle)',
-        engineVersion: Tesseract.version,
-        medicineName: aiAnalysis.identifiedMedicine || primaryMedicineName || "Unknown",
-        processedImagePath: processedImagePath,
-        aiAnalysis: aiAnalysis
-      };
-
-      resolve(ocrResult);
     } catch (error) {
       reject(error);
     }
   });
 };
+
+/* IGNORE LEGACY TESSERACT HELPERS FOR NOW */
+/* But performAIAnalysis fallback needs killing */
 
 /**
  * Preprocess image for High-Res OCR (Upscale + Sharpen)
@@ -381,23 +334,20 @@ const performAIAnalysis = async (text, medicineName) => {
       sideEffects: analysis.sideEffects,
       warnings: analysis.warnings,
       recommendations: [
-        'Always follow prescribed dosage',
-        'Store in cool, dry place',
-        'Keep out of reach of children',
         'Consult doctor for any concerns'
       ]
     };
   } catch (error) {
     console.error('Error in AI analysis:', error);
-    // Fallback to basic analysis if AI service fails
+    // STRICT FAILURE
     return {
-      identifiedMedicine: medicineName || 'Unknown',
-      confidence: 50,
-      dosageInfo: extractDosageInfo(text),
-      usageInfo: extractUsageInfo(text),
-      sideEffects: extractSideEffects(text),
-      warnings: extractWarnings(text),
-      recommendations: generateRecommendations(medicineName)
+      identifiedMedicine: 'Analysis Failed',
+      confidence: 0,
+      dosageInfo: "AI Error",
+      usageInfo: "Could not analyze.",
+      sideEffects: [],
+      warnings: [],
+      recommendations: ["System Error. Please check AI Engine."]
     };
   }
 };

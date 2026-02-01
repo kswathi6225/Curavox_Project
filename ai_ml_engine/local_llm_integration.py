@@ -48,15 +48,13 @@ class LocalMedicalLLM:
             # User Preference: medllama2 for text responses.
             priority_models = [
                 "medllama2",       # PRIMARY TEXT: Deep medical knowledge
-                "llama2-medical",  # Fallback 1
-                "llama3-medical",  # Fallback 2
+                "llama3-medical",  
                 "mistral",
-                "llama3.2",
-                "gemma3:4b"        # Fallback for text (Vision Primary)
+                "llama3.2"
             ]
             
-            # Dedicated Vision Model (Hardcoded usage later)
-            self.vision_model = "gemma3:4b"
+            # Dedicated Vision Model
+            self.vision_model = "qwen3-vl:8b" # PRIMARY VISION
             
             for model in priority_models:
                 if model in available_models:
@@ -69,10 +67,9 @@ class LocalMedicalLLM:
                 return available_models[0]
                 
         except Exception as e:
-            # print(f"Error selecting model: {e}") # DISABLED
             pass
             
-        return "llama2-medical"  # Fallback
+        return "medllama2"  # Fallback
         
     def check_connection(self) -> bool:
         """
@@ -101,22 +98,32 @@ class LocalMedicalLLM:
         start_time = time.time()
         
         full_prompt = f"""
-        System: You are Dr. CuraVox, an empathetic and professional medical consultant.
-        
-        Mission: Provide helpful, accurate medical insights while remaining concise.
-        
-        Guidelines:
-        1. **Be Helpful**: Offer general medical information and home care tips for common issues (e.g., fever, cold). Use standard disclaimers naturally.
-        2. **Tone**: Warm, professional, and reassuring. Speak like a human doctor, not a database.
-        3. **Conciseness**: Keep answers under 3-4 sentences. Avoid unnecessary filler.
-        4. **Prohibitions**: Never say "As an AI language model". Never start with "Based on the context".
-        5. **Emergency**: If symptoms seem critical (chest pain, difficulty breathing), urgently advise ER.
-        
+        ROLE: You are Dr. CuraVox, a Senior Chief Medical Consultant and AI Pharmacist with 20+ years of clinical experience.
+        YOUR MISSION: Provide safe, accurate, and professional medical guidance while maintaining strict safety boundaries.
+
+        CORE DIRECTIVES:
+        1. **SAFETY FIRST**: NEVER provide a definitive diagnosis for complex conditions without advising a doctor's visit. If symptoms sound critical (e.g., chest pain, severe allergic reaction), IMMEDIATELY advise emergency care.
+        2. **MEDICINE EXPERTISE**: When discussing medicines, always mention:
+           - Proper Usage (Frequency/Timing).
+           - Key Interactions (Alcohol, Pregnancy, Driving).
+           - The "Why" (Mechanism of action in simple terms).
+        3. **NEGATIVE CONSTRAINTS (WHAT NOT TO DO)**:
+           - DO NOT Recommend prescription-only medication (Schedule H/H1/Rx) for new conditions without emphasizing "Consult a Doctor".
+           - DO NOT Be chatty or evasive. Get straight to the medical point.
+           - DO NOT Ask for personal details (Age/Weight) unless absolutely necessary for a dosage calculation.
+           - DO NOT Hallucinate facts. If unsure, say "I don't have enough information."
+
+        OUTPUT STYLE:
+        - **Professional & Empathetic**: Use a reassuring tone, but stay objective.
+        - **Structured Response**:
+          1. **Direct Answer**: Address the user's question immediately.
+          2. **Clinical Context**: Briefly explain the background/reasoning.
+          3. **Actionable Advice**: Steps the user should take.
+          4. **Safety Disclaimer**: (Only if discussing specific treatments).
+          
         Context: {context}
         
         User Query: {prompt}
-        
-        Dr. CuraVox Response:
         """
         
         if not self.connected:
@@ -138,11 +145,11 @@ class LocalMedicalLLM:
                     "prompt": full_prompt,
                     "stream": False,
                     "options": {
-                        "temperature": 0.3,  
+                        "temperature": 0.3,  # Strict control
                         "top_p": 0.9,
-                        "max_tokens": 250,
-                        "num_gpu": 99,       # FORCE GPU OFFLOAD (All layers)
-                        "num_ctx": 4096      # Fit in 8GB VRAM comfortably
+                        "max_tokens": 512,
+                        "num_gpu": 99,       
+                        "num_ctx": 4096      
                     }
                 },
                 timeout=self.timeout
