@@ -34,14 +34,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Import all components using absolute imports
 try:
-    from inference.optimized_medicine_analyzer import OptimizedMedicineAnalyzer, MedicineInfo
     from local_llm_integration import LocalMedicalLLM, LLMResponse
     from caching_system import cache_manager, cache_memoize, LRUCache
 except ImportError as e:
     print(f"Import error: {e}")
-    print("Attempting alternative import paths...")
     # Fallback imports for development
-    from ai_ml_engine.inference.optimized_medicine_analyzer import OptimizedMedicineAnalyzer, MedicineInfo
     from ai_ml_engine.local_llm_integration import LocalMedicalLLM, LLMResponse
     from ai_ml_engine.caching_system import cache_manager, cache_memoize, LRUCache
 
@@ -49,14 +46,29 @@ except ImportError as e:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+@dataclass
+class MedicineInfo:
+    """Standardized Medicine Information Container"""
+    name: str = "Unknown Medicine"
+    uses: List[str] = None
+    side_effects: List[str] = None
+    dosage_instructions: str = "Consult doctor"
+    warnings: List[str] = None
+    confidence_score: float = 0.0
+    
+    def __post_init__(self):
+        if self.uses is None: self.uses = []
+        if self.side_effects is None: self.side_effects = []
+        if self.warnings is None: self.warnings = []
+
 class MedicalAICore:
     """
-    Core medical AI system - Streamlined for MedLlama2 & Qwen3-VL
+    Core medical AI system - Pure Local LLM (MedLlama2 & Qwen3-VL)
+    No "Dummy" Regex logic.
     """
     
     def __init__(self):
         # Initialize Core Components
-        self.medicine_analyzer = OptimizedMedicineAnalyzer()
         self.local_llm = LocalMedicalLLM()
         self.cache_manager = cache_manager
         
@@ -64,7 +76,7 @@ class MedicalAICore:
         self.llm_available = self.local_llm.check_connection()
         self.system_initialized = True
         
-        logger.info("Dr. CuraVox AI Core (Streamlined) initialized successfully")
+        logger.info("Dr. CuraVox AI Core (Pure LLM) initialized successfully")
 
     def process_voice_command_intent(self, command: str, user_id: str) -> Dict[str, Any]:
         """
@@ -80,81 +92,78 @@ class MedicalAICore:
     
     def analyze_medicine_from_image(self, image_path: str) -> MedicineInfo:
         """
-        Analyze medicine from image using Qwen3-VL (via Local LLM) logic or basic OCR text.
+        Analyze medicine from image using Qwen3-VL (via Local LLM) logic.
         """
-        # Note: The actual Image -> Text/JSON happens in Node.js (ocrService.js) using Qwen3-VL directly via axios.
-        # This python method is technically legacy for 'text analysis' unless we move Vision here.
-        # Currently Node.js calls 'analyze_medicine_text' after extracting text/json.
-        # But if 'analyze_medicine_image' is called (Action), we use local_llm.generate_image_response.
+        # Node.js handles the specific image handling via local_llm_integration or direct calls.
+        # This python method is kept for API compatibility if needed.
         pass
 
     def analyze_medicine_from_text(self, text: str) -> MedicineInfo:
         """
-        Analyze medicine information from text
+        Analyze medicine information from text using Pure MedLlama2.
         """
         # Check cache first
-        cache_key = f"medicine_text:{hash(text)}"
+        cache_key = f"medicine_text_llm:{hash(text)}"
         cached_result = self.cache_manager.get_cached_medicine_info(cache_key)
         if cached_result:
-            logger.info("Retrieved cached medicine analysis from text")
+            logger.info("Retrieved cached medicine analysis")
             return cached_result
         
-        # 1. Try Optimized Analyzer (Regex + Knowledge Base)
-        medicine_info = self.medicine_analyzer.analyze_medicine_from_text(text)
+        if not self.llm_available:
+            return MedicineInfo(name="System Offline", warnings=["AI Engine Unavailable"])
+
+        logger.info("Engaging MedLlama2 for Medicine Analysis...")
         
-        # 2. LLM Fallback: ALWAYS ENGAGE if text looks like a Multi-Angle Scan (contains "[Angle") or if confidence is low.
-        is_multi_angle = "[Angle" in text
+        prompt = f"""
+        Analyze the following extracted text from a medicine package/strip.
+        The text may be noisy or contain OCR errors.
         
-        if (medicine_info.name == "Unknown Medicine" or medicine_info.confidence_score < 0.7 or is_multi_angle) and self.llm_available:
-            logger.info("Engaging Local LLM for Deep Multi-Angle Analysis...")
-            
-            prompt = f"""
-            I have scanned a medicine strip from 4 different angles to capture all text.
-            Here is the combined noisy OCR text:
-            
-            "{text}"
-            
-            Your Task:
-            1. Look through the noise in all angles.
-            2. Identify the MEDICINE NAME (Brand or Generic). Look for patterns like "Metformin", "Paracetamol", etc.
-            3. Identify the DOSAGE (e.g., 500mg, 10mg). Ignore realistic-looking typos (like '5000mg') if they seem impossible, assume standard dosages.
-            4. Reconstruct the likely true information.
-            
-            Return ONLY a valid JSON object with:
-            {{
-                "name": "Identified Name",
-                "uses": ["Use 1", "Use 2"],
-                "side_effects": ["Side Effect 1"],
-                "dosage": "Standard Dosage",
-                "warnings": ["Warning 1"]
-            }}
-            """
-            
-            llm_response = self.local_llm.generate_medical_response(prompt)
-            
-            # Attempt to parse LLM JSON response
-            try:
-                import re
-                json_match = re.search(r'\{.*\}', llm_response.response, re.DOTALL)
-                if json_match:
-                    data = json.loads(json_match.group(0))
-                    
-                    # Update medicine info with LLM intelligence
-                    medicine_info.name = data.get('name', medicine_info.name)
-                    medicine_info.uses = data.get('uses', medicine_info.uses)
-                    medicine_info.side_effects = data.get('side_effects', medicine_info.side_effects)
-                    medicine_info.dosage_instructions = str(data.get('dosage', medicine_info.dosage_instructions))
-                    medicine_info.warnings = data.get('warnings', medicine_info.warnings)
-                    medicine_info.confidence_score = 0.90
-                    
-                    logger.info(f"LLM successfully deduced medicine from multi-angle scan: {medicine_info.name}")
-            except Exception as e:
-                logger.warning(f"Failed to parse LLM JSON fallback: {e}")
+        EXTRACTED TEXT:
+        "{text}"
+        
+        Your Task:
+        1. Identify the MEDICINE NAME (Brand or Generic).
+        2. Identify USES (Indication).
+        3. Identify DOSAGE (Strength/Form).
+        4. Identify WARNINGS or STORAGE info.
+        
+        Return ONLY a valid JSON object with:
+        {{
+            "name": "Identified Name",
+            "uses": ["Use 1", "Use 2"],
+            "side_effects": ["Side Effect 1"],
+            "dosage": "500mg Tablet",
+            "warnings": ["Warning 1"],
+            "confidence": 0.95
+        }}
+        """
+        
+        llm_response = self.local_llm.generate_medical_response(prompt)
+        
+        # Default fallback
+        med_info = MedicineInfo(confidence_score=0.0)
+        
+        try:
+            import re
+            json_match = re.search(r'\{.*\}', llm_response.response, re.DOTALL)
+            if json_match:
+                data = json.loads(json_match.group(0))
+                med_info.name = data.get('name', "Unknown")
+                med_info.uses = data.get('uses', [])
+                med_info.side_effects = data.get('side_effects', [])
+                med_info.dosage_instructions = str(data.get('dosage', "As directed"))
+                med_info.warnings = data.get('warnings', [])
+                med_info.confidence_score = float(data.get('confidence', 0.85))
                 
+                logger.info(f"MedLlama2 Identified: {med_info.name}")
+        except Exception as e:
+            logger.warning(f"Failed to parse LLM JSON: {e}")
+            med_info.name = "Analysis Error"
+            
         # Cache the result
-        self.cache_manager.cache_medicine_info(cache_key, medicine_info)
+        self.cache_manager.cache_medicine_info(cache_key, med_info)
         
-        return medicine_info
+        return med_info
     
     def get_medical_advice(self, query: str, context: str = "") -> str:
         """
