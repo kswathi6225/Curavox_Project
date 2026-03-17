@@ -58,15 +58,18 @@ class LocalMedicalLLM:
             
             for model in priority_models:
                 if model in available_models:
-                    # print(f"Selected model: {model}") # DISABLED
+                    print(f"✅ AI Engine Selected Text Model: {model}") 
+                    print(f"✅ AI Engine Selected Vision Model: {self.vision_model}")
                     return model
             
             # If none of the priority models are found, pick the first available one
             if available_models:
-                # print(f"No priority model found. Defaulting to: {available_models[0]}") # DISABLED
-                return available_models[0]
+                fallback = available_models[0]
+                print(f"⚠️ Primary Medical Model not found. Fallback to: {fallback}")
+                return fallback
                 
         except Exception as e:
+            print(f"❌ Model Selection Error: {e}")
             pass
             
         return "medllama2"  # Fallback
@@ -145,7 +148,7 @@ class LocalMedicalLLM:
                     "prompt": full_prompt,
                     "stream": False,
                     "options": {
-                        "temperature": 0.3,  # Strict control
+                        "temperature": 0.3,  # Strict control 
                         "top_p": 0.9,
                         "max_tokens": 512,
                         "num_gpu": 99,       
@@ -282,6 +285,7 @@ class LocalMedicalLLM:
             
         Returns:
             LLMResponse: Summary of the medical text
+            
         """
         prompt = f"""
         Please provide a clear, concise summary of the following medical information:
@@ -355,26 +359,23 @@ class LocalMedicalLLM:
 
     def generate_image_response(self, image_path: str, prompt: str) -> LLMResponse:
         """
-        Generate a response based on an image using a multimodal local model (Gemma 3)
+        Generate a response based on an image using a multimodal local model (Qwen3-VL)
         """
         import base64
         
         start_time = time.time()
         
-        # Ensure we use a vision model
-        vision_model = getattr(self, "vision_model", "gemma3:4b")
+        # Ensure we use the correct vision model (Qwen3-VL)
+        vision_model = getattr(self, "vision_model", "qwen3-vl:8b")
         if not self.check_model_availability(vision_model):
-             # Try to see if current model is vision capable (e.g. if we fell back to gemma3)
-             if "gemma3" in self.model or "llava" in self.model:
-                 vision_model = self.model
-             else:
-                 return LLMResponse(
-                    response=f"Vision model ({vision_model}) not found locally. Please run 'ollama pull {vision_model}'",
-                    confidence=0.0,
-                    processing_time=0.0,
-                    model_used="none",
-                    tokens_used=0
-                )
+             # Strict check for Qwen3-VL
+             return LLMResponse(
+                response=f"Vision model ({vision_model}) not found locally. Please run 'ollama pull {vision_model}'",
+                confidence=0.0,
+                processing_time=0.0,
+                model_used="none",
+                tokens_used=0
+            )
 
         try:
             with open(image_path, "rb") as img_file:

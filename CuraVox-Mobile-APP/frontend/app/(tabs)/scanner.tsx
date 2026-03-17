@@ -1,24 +1,30 @@
 import { View, Text, StyleSheet, TouchableOpacity, Image, Alert, ActivityIndicator, ScrollView, Modal, Dimensions, Platform } from 'react-native';
 import { useState, useEffect, useRef } from 'react';
+import { useIsFocused } from '@react-navigation/native';
 import { CameraView, useCameraPermissions, FlashMode } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
-import // ImageManipulator removed - capturing full frame
-  'expo-image-manipulator';
+import * as ImageManipulator from 'expo-image-manipulator';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Speech from 'expo-speech';
 import { scanService } from '../../services/api';
+import { useAgent } from '../../context/AgentContext';
+import { useRouter } from 'expo-router';
 
 const { width, height } = Dimensions.get('window');
 
 type ScanMode = 'medicine' | 'prescription';
 
 export default function ScannerScreen() {
+  const router = useRouter();
+  const isFocused = useIsFocused();
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
   const [scannedImage, setScannedImage] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [result, setResult] = useState<any>(null);
+
+  const { setScreenContext, pendingAction, clearPendingAction } = useAgent();
 
   // New Camera Controls
   const [scanMode, setScanMode] = useState<ScanMode>('medicine');
@@ -55,24 +61,67 @@ export default function ScannerScreen() {
     })();
   }, []);
 
-  // Stop speech when leaving screen
+  const [isAutoScanning, setIsAutoScanning] = useState(false);
+  const autoScanInterval = useRef<ReturnType<typeof setInterval> | null>(null);
+  const canCaptureRef = useRef(true);
+  const handleSmartCaptureRef = useRef<((isAuto?: boolean) => Promise<void>) | null>(null);
+
   useEffect(() => {
-    return () => {
+    canCaptureRef.current = !analyzing && !result && !historyVisible && !scannedImage && isFocused;
+
+    // Broadcast Screen Context
+    if (isFocused) {
+      setScreenContext('ScannerScreen', {
+        currentMode: scanMode,
+        hasScannedResult: !!result,
+        currentMedicineLabel: result?.medicineName || 'None'
+      });
+    }
+  }, [analyzing, result, historyVisible, scannedImage, isFocused, scanMode]);
+
+  useEffect(() => {
+    if (permission && permission.granted && !isAutoScanning && !scannedImage && !result && isFocused) {
+      startAutoScan();
+    }
+
+    // Cleanup when losing focus
+    if (!isFocused) {
+      stopAutoScan();
       Speech.stop();
-    };
-  }, []);
+    }
+  }, [permission?.granted, isFocused]);
+
+  const startAutoScan = () => {
+    if (autoScanInterval.current) {
+      clearInterval(autoScanInterval.current);
+    }
+    setIsAutoScanning(true);
+    speakOnce("Live scanning started. Hold your medicine steady in front of the camera.");
+
+    // Auto-capture every 4 seconds, but ONLY if not already busy
+    autoScanInterval.current = setInterval(() => {
+      if (canCaptureRef.current && handleSmartCaptureRef.current && !analyzing) {
+        handleSmartCaptureRef.current(true);
+      }
+    }, 4000);
+  };
+  const stopAutoScan = () => {
+    setIsAutoScanning(false);
+    if (autoScanInterval.current) {
+      clearInterval(autoScanInterval.current);
+      autoScanInterval.current = null;
+    }
+    speakOnce("Live Scanning Paused.");
+  };
 
   const loadScanHistory = async () => {
+    // ... history unchanged
     setLoadingHistory(true);
     setHistoryVisible(true);
     try {
       const res = await scanService.getHistory();
       if (res.success && Array.isArray(res.scans)) {
-        // Safe Filter
-        const scans = res.scans.filter((s: any) => {
-          // Only show if it has analysis and NOT manual (or if isManual is undefined)
-          return s && s.analysis && s.analysis.isManual !== true;
-        });
+        const scans = res.scans.filter((s: any) => s && s.analysis && s.analysis.isManual !== true);
         setHistoryScans(scans);
       }
     } catch (e) {
@@ -83,6 +132,7 @@ export default function ScannerScreen() {
   };
 
   const handleDeleteHistoryItem = async (id: string) => {
+    // ... implementation same
     Alert.alert("Delete Scan", "Are you sure you want to delete this scan record?", [
       { text: "Cancel", style: "cancel" },
       {
@@ -106,12 +156,197 @@ export default function ScannerScreen() {
     setResult(scan.analysis);
     setScannedImage(scan.imageUrl || (scan.imageBase64 ? `data:image/jpeg;base64,${scan.imageBase64}` : null));
     setHistoryVisible(false);
-
-    // TRIGGER VOICE for History Item
     if (scan.analysis?.patientFriendlySpeech) {
       speakOnce(scan.analysis.patientFriendlySpeech);
     } else if (scan.analysis?.doctor_insight) {
       speakOnce(scan.analysis.doctor_insight);
+    }
+  };
+
+
+
+  const toggleFlash = () => {
+    setFlash(current => {
+      if (current === 'off') return 'on';
+      if (current === 'on') return 'auto';
+      return 'off';
+    });
+  };
+
+  useEffect(() => {
+    handleSmartCaptureRef.current = handleSmartCapture;
+  });
+
+  const handleSmartCapture = async (isPreview = false) => {
+    if (!permission || !permission.granted || !cameraRef.current) return;
+
+    if (scanMode === 'prescription') {
+      if (!isPreview) Alert.alert("Coming Soon", "Prescription analysis is under development.");
+      return;
+    }
+
+    if (!isPreview) {
+      Speech.stop();
+      speakOnce('Capturing...');
+    }
+
+    try {
+      const qualityOpt = isPreview ? 0.2 : 0.8;
+      const photo = await cameraRef.current.takePictureAsync({
+        quality: qualityOpt,
+        base64: true,
+        skipProcessing: true,
+      });
+
+      if (!photo) return;
+
+      if (isPreview && photo.base64 && photo.base64.length < 50000) {
+        return; // Silent skip for blank/dark frames
+      }
+
+      if (!isPreview) {
+        setScannedImage(photo.uri);
+      }
+
+      const uploadAsset = {
+        uri: photo.uri,
+        type: 'image/jpeg',
+        fileName: `capture_${Date.now()}.jpg`,
+        width: photo.width,
+        height: photo.height
+      };
+
+      await analyzeMedicine(uploadAsset, isPreview, photo.uri);
+
+    } catch (e) {
+      console.error("Capture failed", e);
+      if (!isPreview) Alert.alert("Error", "Failed to capture.");
+    }
+  };
+
+  const pickImage = async () => {
+    const result = await ImagePicker.launchImageLibraryAsync({
+      mediaTypes: ['images'],
+      allowsEditing: false,
+      quality: 1,
+      base64: true,
+    });
+
+    if (!result.canceled && result.assets[0]) {
+      const asset = result.assets[0];
+      setScannedImage(asset.uri);
+      analyzeMedicine(asset);
+    }
+  };
+
+  // Agent Action Listener
+  useEffect(() => {
+    if (isFocused && pendingAction) {
+      if (pendingAction.command === 'START_LIVE_SCAN') {
+        // Stop the auto loop and force a manual HD capture
+        stopAutoScan();
+        handleSmartCapture(false);
+        clearPendingAction();
+      } else if (pendingAction.command === 'OPEN_GALLERY') {
+        pickImage();
+        clearPendingAction();
+      }
+    }
+  }, [isFocused, pendingAction]);
+
+  const analyzeMedicine = async (photo: any, isPreview = false, originalUri?: string) => {
+    if (!isPreview) {
+      setAnalyzing(true);
+      speakOnce(scanMode === 'prescription' ? 'Processing prescription...' : 'Identifying medicine...');
+    } else {
+      console.log("Live scan analyzing frame...");
+    }
+
+    try {
+      const response = await scanService.uploadScan(photo);
+
+      if (response.success) {
+        const analysis = response.analysis;
+
+        const medNameLower = (analysis.medicineName || '').toLowerCase();
+        const isNotApplicable = medNameLower.includes("not applicable") || medNameLower.includes("error") || medNameLower.includes("none") || medNameLower.includes("local analysis");
+
+        // If backend explicitly says NO_MEDICINE or hallucinated a failure state
+        if (analysis.error || analysis.isNoMedicine || isNotApplicable) {
+          if (isPreview) {
+            console.log("Preview missed medicine, continuing...");
+            // Provide feedback to user during live scan failure
+            speakOnce("Medicine not found. Please reposition or hold steady.");
+          } else {
+            // Stay on camera, just speak and alert, then reset to allow another attempt
+            speakOnce("Could not identify. Please try again.");
+            Alert.alert('Cannot Identify', "Please ensure the label is clear and try again.");
+            setScannedImage(null);
+            setResult(null);
+            setAnalyzing(false);
+          }
+        } else {
+          // Success! Medicine found.
+          if (isPreview) {
+            console.log("Medicine detected during live scan!");
+            // CRITICAL: Stop everything else FIRST so UI is responsive
+            stopAutoScan();
+            setIsAutoScanning(false);
+            if (originalUri) setScannedImage(originalUri);
+          }
+
+          const speechText = analysis.patientFriendlySpeech || `Identified ${analysis.medicineName}`;
+          Speech.stop();
+          Speech.speak(speechText);
+          setResult(analysis);
+        }
+      } else {
+        throw new Error("Upload failed");
+      }
+    } catch (err) {
+      console.error("Analysis Error:", err);
+      if (!isPreview) {
+        const errorMsg = 'Failed to analyze. Please try again.';
+        speakOnce(errorMsg);
+        Alert.alert('Error', errorMsg);
+        setResult({ error: errorMsg });
+      }
+    } finally {
+      if (!isPreview) setAnalyzing(false);
+    }
+  };
+
+  const goToReminders = () => {
+    router.push({
+      pathname: '/features/reminders',
+      params: { med: result?.medicineName, dose: result?.strength }
+    });
+  };
+
+  const goToInteractions = () => {
+    router.push({
+      pathname: '/(tabs)/interactions',
+      params: { med: result?.medicineName }
+    });
+  };
+  const resetScan = () => {
+    setScannedImage(null);
+    setResult(null);
+    setAnalyzing(false);
+    speakOnce('Scanner Reset');
+    setTimeout(() => {
+      startAutoScan();
+    }, 500);
+  };
+
+  const exitScan = () => {
+    setScannedImage(null);
+    setResult(null);
+    stopAutoScan();
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(tabs)');
     }
   };
 
@@ -134,131 +369,27 @@ export default function ScannerScreen() {
     );
   }
 
-  const toggleFlash = () => {
-    setFlash(current => {
-      if (current === 'off') return 'on';
-      if (current === 'on') return 'auto';
-      return 'off';
-    });
-  };
+  return (
+    <View style={styles.container}>
+      <LinearGradient colors={scannedImage || analyzing ? ['#fff', '#f8fafc'] : ['#000', '#1e293b']} style={styles.background} />
 
-  const handleSmartCapture = async () => {
-    if (!permission || !permission.granted) {
-      Alert.alert("Permission", "Camera permission is required.");
-      return;
-    }
-
-    // BLOCK PRESCRIPTION MODE
-    if (scanMode === 'prescription') {
-      Alert.alert("Coming Soon", "Prescription analysis is under development and will be available in the next update!");
-      return;
-    }
-
-    if (!cameraRef.current) return;
-
-    // Stop any previous speech
-    Speech.stop();
-    // Feedback - non-blocking
-    speakOnce('Capturing...');
-
-    try {
-      // FULL FRAME CAPTURE - No Cropping
-      // The user wants detection anywhere in the frame.
-      const photo = await cameraRef.current.takePictureAsync({
-        quality: 1,
-        base64: true,
-        skipProcessing: true, // Speed optimization
-      });
-
-      if (!photo) {
-        Alert.alert("Capture Error", "No photo returned.");
-        return;
-      }
-
-      setScannedImage(photo.uri);
-
-      // FIX: Standardize object to match ImagePicker asset for reliable upload
-      const uploadAsset = {
-        uri: photo.uri,
-        type: 'image/jpeg', // Explicitly set type (Camera doesn't always provide it)
-        fileName: `capture_${Date.now()}.jpg`,
-        width: photo.width,
-        height: photo.height
-      };
-
-      analyzeMedicine(uploadAsset);
-
-    } catch (e) {
-      console.error("Smart Capture failed", e);
-      Alert.alert("Error", "Failed to capture: " + (e instanceof Error ? e.message : String(e)));
-    }
-  };
-
-  const pickImage = async () => {
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      allowsEditing: false,
-      quality: 1,
-      base64: true,
-    });
-
-    if (!result.canceled && result.assets[0]) {
-      setScannedImage(result.assets[0].uri);
-      analyzeMedicine(result.assets[0]);
-    }
-  };
-
-  const analyzeMedicine = async (photo: any) => {
-    setAnalyzing(true);
-    speakOnce(scanMode === 'prescription' ? 'Processing prescription...' : 'Identifying medicine...');
-
-    try {
-      const response = await scanService.uploadScan(photo);
-
-      if (response.success) {
-        const analysis = response.analysis;
-
-        if (analysis.error) {
-          speakOnce("Could not identify.");
-          Alert.alert('Cannot Identify', analysis.error);
-          setResult({ error: analysis.error });
-        } else {
-          // Success
-          const speechText = analysis.patientFriendlySpeech || `Identified: ${analysis.medicineName}`;
-          speakOnce(speechText);
-          setResult(analysis);
-        }
-      }
-    } catch {
-      const errorMsg = 'Failed to analyze. Please try again.';
-      speakOnce(errorMsg);
-      Alert.alert('Error', errorMsg);
-      setResult({ error: errorMsg });
-    } finally {
-      setAnalyzing(false);
-    }
-  };
-
-  const resetScan = () => {
-    setScannedImage(null);
-    setResult(null);
-    speakOnce('Ready');
-  };
-
-  if (scannedImage) {
-    return (
-      <View style={styles.container}>
-        <LinearGradient colors={['#fff', '#f8fafc']} style={styles.background} />
-        <ScrollView contentContainerStyle={{ paddingBottom: 150 }}>
-
-          {/* Header Image (Contain Mode for Visibility) */}
+      {scannedImage || analyzing ? (
+        <ScrollView contentContainerStyle={{ paddingBottom: 150 }} showsVerticalScrollIndicator={false}>
+          {/* Header Image */}
           <View style={[styles.imageCard, scanMode === 'prescription' && styles.imageCardDoc]}>
-            <Image source={{ uri: scannedImage }} style={styles.scannedImage} resizeMode="contain" />
+            <Image source={{ uri: scannedImage || 'https://via.placeholder.com/300' }} style={styles.scannedImage} resizeMode="contain" />
             <LinearGradient colors={['transparent', 'rgba(0,0,0,0.8)']} style={styles.imageOverlay}>
-              <TouchableOpacity onPress={resetScan} style={styles.retakeBtn}>
-                <Ionicons name="camera-reverse" size={16} color="#fff" />
-                <Text style={styles.retakeText}>RETAKE</Text>
-              </TouchableOpacity>
+              <View style={{ flexDirection: 'row', gap: 16 }}>
+                <TouchableOpacity onPress={resetScan} style={styles.retakeBtn}>
+                  <Ionicons name="camera-reverse" size={16} color="#fff" />
+                  <Text style={styles.retakeText}>RETAKE</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity onPress={exitScan} style={[styles.retakeBtn, { backgroundColor: 'rgba(239, 68, 68, 0.2)', borderColor: 'rgba(239, 68, 68, 0.4)' }]}>
+                  <Ionicons name="close-circle" size={16} color="#fff" />
+                  <Text style={styles.retakeText}>EXIT</Text>
+                </TouchableOpacity>
+              </View>
             </LinearGradient>
           </View>
 
@@ -266,33 +397,47 @@ export default function ScannerScreen() {
             <View style={styles.loadingContainer}>
               <ActivityIndicator size="large" color="#6366f1" />
               <Text style={styles.loadingTitle}>{scanMode === 'prescription' ? 'READING PRESCRIPTION...' : 'ANALYZING MEDICINE...'}</Text>
-              <Text style={styles.loadingSubtitle}>AI is reading the full image...</Text>
+              <Text style={styles.loadingSubtitle}>Our AI is extracting clinical details...</Text>
             </View>
           ) : result ? (
-            <View style={{ backgroundColor: '#fff', borderRadius: 32, marginTop: -24, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.1, elevation: 5 }}>
-
+            <View style={{ backgroundColor: '#fff', borderRadius: 32, marginTop: -32, overflow: 'hidden', shadowColor: '#000', shadowOpacity: 0.1, elevation: 10, borderTopWidth: 1, borderTopColor: '#f1f5f9' }}>
               {result.error ? (
                 <View style={styles.errorCard}>
-                  <Ionicons name="alert-circle" size={40} color="#ef4444" />
+                  <Ionicons name="alert-circle" size={48} color="#ef4444" />
                   <Text style={styles.errorText}>{result.error}</Text>
+                  <TouchableOpacity onPress={resetScan} style={[styles.button, { marginTop: 20 }]}>
+                    <Text style={styles.buttonText}>Try Another Scan</Text>
+                  </TouchableOpacity>
                 </View>
               ) : (
                 <>
-                  {/* HEADER: STATUS & CONFIDENCE */}
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 16, backgroundColor: '#f0fdf4', borderBottomWidth: 1, borderBottomColor: '#dcfce7' }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: '#10b981' }} />
-                      <Text style={{ color: '#064e3b', fontWeight: 'bold', fontSize: 12, textTransform: 'uppercase' }}>Analysis Complete</Text>
-                    </View>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', paddingHorizontal: 12, paddingVertical: 4, borderRadius: 12, borderWidth: 1, borderColor: '#d1fae5' }}>
-                      <Text style={{ fontSize: 10, fontWeight: 'bold', color: '#64748b', marginRight: 4 }}>CONFIDENCE</Text>
-                      <Text style={{ fontSize: 12, fontWeight: '900', color: '#059669' }}>
-                        {result.confidence ? Math.round(result.confidence * 100) : 98}%
-                      </Text>
+                  {/* Status Bar */}
+                  <View style={styles.successBar}>
+                    <View style={styles.successDot} />
+                    <Text style={styles.successText}>IDENTIFIED SUCCESSFULLY</Text>
+                    <View style={styles.confidenceBadge}>
+                      <Text style={styles.confidenceLabel}>AI CONFIDENCE</Text>
+                      <Text style={styles.confidenceValue}>{result.confidence ? Math.round(result.confidence * 100) : 99}%</Text>
                     </View>
                   </View>
 
-                  {/* 1. HERO SECTION */}
+                  {/* Quick Actions */}
+                  <View style={styles.actionRow}>
+                    <TouchableOpacity style={styles.actionBtn} onPress={goToReminders}>
+                      <LinearGradient colors={['#6366f1', '#4f46e5']} style={styles.actionGradient}>
+                        <Ionicons name="alarm" size={20} color="#fff" />
+                        <Text style={styles.actionText}>Set Reminder</Text>
+                      </LinearGradient>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.actionBtn} onPress={goToInteractions}>
+                      <LinearGradient colors={['#10b981', '#059669']} style={styles.actionGradient}>
+                        <Ionicons name="git-compare" size={20} color="#fff" />
+                        <Text style={styles.actionText}>Check Interactions</Text>
+                      </LinearGradient>
+                    </TouchableOpacity>
+                  </View>
+
+                  {/* Hero Section */}
                   <View style={styles.heroContainer}>
                     <View style={styles.pillIcon}><Text style={styles.pillText}>💊</Text></View>
                     <Text style={styles.heroTitle}>{result.medicineName || "Unknown"}</Text>
@@ -309,43 +454,35 @@ export default function ScannerScreen() {
                     </View>
 
                     {result.manufacturer && (
-                      <Text style={styles.manufacturer}>MANUFACTURED BY {result.manufacturer}</Text>
+                      <Text style={styles.manufacturer}>From {result.manufacturer}</Text>
                     )}
-
-                    {/* Expiry & Mfg Box */}
-                    {(() => {
-                      const mfg = result.dates?.manufacturingDate;
-                      const exp = result.dates?.expiryDate;
-
-                      if ((!mfg || mfg === "Not Visible") && (!exp || exp === "Not Visible")) return null;
-
-                      // Check Expiry Logic
-                      let isExpired = false;
-                      // Simple check if date string contains a year < current year, or past month
-                      // For now, logic relies on visible cues as regex parsing varies by region.
-                      // We will display strictly what AI found.
-
-                      return (
-                        <View style={{ flexDirection: 'row', gap: 12, marginTop: 16 }}>
-                          {mfg && mfg !== "Not Visible" && (
-                            <View style={{ flex: 1, backgroundColor: '#f0f9ff', padding: 8, borderRadius: 12, borderWidth: 1, borderColor: '#bae6fd', alignItems: 'center' }}>
-                              <Text style={{ fontSize: 10, color: '#0369a1', fontWeight: 'bold', textTransform: 'uppercase' }}>MFD Date</Text>
-                              <Text style={{ fontSize: 12, color: '#0c4a6e', fontWeight: 'bold' }}>{mfg}</Text>
-                            </View>
-                          )}
-                          {exp && exp !== "Not Visible" && (
-                            <View style={{ flex: 1, backgroundColor: '#f0fdf4', padding: 8, borderRadius: 12, borderWidth: 1, borderColor: '#bbf7d0', alignItems: 'center' }}>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                                <Text style={{ fontSize: 10, color: '#15803d', fontWeight: 'bold', textTransform: 'uppercase' }}>EXP Date</Text>
-                                <Ionicons name="alert-circle" size={10} color="#15803d" />
-                              </View>
-                              <Text style={{ fontSize: 12, color: '#14532d', fontWeight: 'bold' }}>{exp}</Text>
-                            </View>
-                          )}
-                        </View>
-                      )
-                    })()}
                   </View>
+
+                  {/* Expiry & Mfg Box */}
+                  {(() => {
+                    const mfg = result.dates?.manufacturingDate;
+                    const exp = result.dates?.expiryDate;
+                    if ((!mfg || mfg === "Not Visible") && (!exp || exp === "Not Visible")) return null;
+                    return (
+                      <View style={{ flexDirection: 'row', gap: 12, paddingHorizontal: 24, paddingBottom: 16 }}>
+                        {mfg && mfg !== "Not Visible" && (
+                          <View style={{ flex: 1, backgroundColor: '#f0f9ff', padding: 8, borderRadius: 12, borderWidth: 1, borderColor: '#bae6fd', alignItems: 'center' }}>
+                            <Text style={{ fontSize: 10, color: '#0369a1', fontWeight: 'bold', textTransform: 'uppercase' }}>MFD Date</Text>
+                            <Text style={{ fontSize: 12, color: '#0c4a6e', fontWeight: 'bold' }}>{mfg}</Text>
+                          </View>
+                        )}
+                        {exp && exp !== "Not Visible" && (
+                          <View style={{ flex: 1, backgroundColor: '#f0fdf4', padding: 8, borderRadius: 12, borderWidth: 1, borderColor: '#bbf7d0', alignItems: 'center' }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                              <Text style={{ fontSize: 10, color: '#15803d', fontWeight: 'bold', textTransform: 'uppercase' }}>EXP Date</Text>
+                              <Ionicons name="alert-circle" size={10} color="#15803d" />
+                            </View>
+                            <Text style={{ fontSize: 12, color: '#14532d', fontWeight: 'bold' }}>{exp}</Text>
+                          </View>
+                        )}
+                      </View>
+                    );
+                  })()}
 
                   {/* 2. USAGE GUIDE (Horizontal) */}
                   {result.typical_schedule && (
@@ -415,7 +552,7 @@ export default function ScannerScreen() {
                     </View>
 
                     {/* Side Effects */}
-                    {result.sideEffects && result.sideEffects.length > 0 && (
+                    {result.sideEffects && (result.sideEffects || []).length > 0 && (
                       <View style={{ padding: 20, paddingTop: 0 }}>
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 }}>
                           <View style={{ backgroundColor: '#ffedd5', padding: 4, borderRadius: 6 }}><Ionicons name="alert" size={16} color="#ea580c" /></View>
@@ -450,73 +587,88 @@ export default function ScannerScreen() {
                       "Identify medicines from labels. Always check actual package."
                     </Text>
                   </View>
-
                 </>
               )}
             </View>
           ) : null}
         </ScrollView>
-      </View>
-    );
-  }
+      ) : (
+        <>
+          {/* Top Header Controls */}
+          <View style={styles.topControls}>
+            <TouchableOpacity onPress={toggleFlash} style={styles.iconButton}>
+              <Ionicons name={flash === 'on' ? 'flash' : flash === 'auto' ? 'flash-outline' : 'flash-off'} size={24} color="#fff" />
+            </TouchableOpacity>
 
-  return (
-    <View style={styles.container}>
-      <LinearGradient colors={['#000', '#1e293b']} style={styles.background} />
-
-      {/* Top Header Controls */}
-      <View style={styles.topControls}>
-        <TouchableOpacity onPress={toggleFlash} style={styles.iconButton}>
-          <Ionicons name={flash === 'on' ? 'flash' : flash === 'auto' ? 'flash-outline' : 'flash-off'} size={24} color="#fff" />
-        </TouchableOpacity>
-
-        <View style={styles.modeSwitch}>
-          <TouchableOpacity
-            onPress={() => setScanMode('medicine')}
-            style={[styles.modeBtn, scanMode === 'medicine' && styles.modeBtnActive]}
-          >
-            <Text style={[styles.modeText, scanMode === 'medicine' && styles.modeTextActive]}>Medicine</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={() => Alert.alert("Coming Soon", "Prescription mode is currently under development.")}
-            style={[styles.modeBtn, scanMode === 'prescription' && styles.modeBtnActive, { opacity: 0.6 }]}
-          >
-            <Text style={[styles.modeText, scanMode === 'prescription' && styles.modeTextActive]}>Prescription</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-
-      {/* Camera View - Wrap in View to layout properly */}
-      <View style={{ flex: 1 }}>
-        <CameraView
-          style={styles.camera}
-          facing="back"
-          ref={cameraRef}
-          flash={flash}
-          zoom={zoom}
-        >
-          <View style={styles.cameraOverlay}>
-            {/* CLEAN VIEW - No Boxes as requested */}
+            <View style={styles.modeSwitch}>
+              <TouchableOpacity
+                onPress={() => setScanMode('medicine')}
+                style={[styles.modeBtn, scanMode === 'medicine' && styles.modeBtnActive]}
+              >
+                <Text style={[styles.modeText, scanMode === 'medicine' && styles.modeTextActive]}>Medicine</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => Alert.alert("Coming Soon", "Prescription mode is currently under development.")}
+                style={[styles.modeBtn, scanMode === 'prescription' && styles.modeBtnActive, { opacity: 0.6 }]}
+              >
+                <Text style={[styles.modeText, scanMode === 'prescription' && styles.modeTextActive]}>Prescription</Text>
+              </TouchableOpacity>
+            </View>
           </View>
-        </CameraView>
-      </View>
 
-      {/* Controls */}
-      <View style={styles.controls}>
-        <TouchableOpacity style={styles.controlBtn} onPress={pickImage}>
-          <Ionicons name="images" size={28} color="#fff" />
-          <Text style={styles.controlLabel}>GALLERY</Text>
-        </TouchableOpacity>
+          {/* Camera View */}
+          <CameraView
+            style={styles.camera}
+            facing="back"
+            ref={cameraRef}
+            flash={flash}
+            zoom={zoom}
+          >
+            {isAutoScanning ? (
+              <View style={[styles.cameraOverlay, { backgroundColor: 'rgba(99, 102, 241, 0.2)' }]}>
+                <View style={styles.radarCircle}>
+                  <Ionicons name="scan-outline" size={150} color="rgba(255,255,255,0.8)" />
+                </View>
+                <Text style={styles.guideText}>LIVE SCAN ACTIVE</Text>
+                <Text style={{ color: '#fff', fontSize: 12, marginTop: 8 }}>Hold medicine steady...</Text>
+              </View>
+            ) : (
+              <View style={styles.cameraOverlay} />
+            )}
+          </CameraView>
 
-        <TouchableOpacity style={styles.captureBtn} onPress={handleSmartCapture}>
-          <View style={styles.captureInner} />
-        </TouchableOpacity>
+          {/* Controls */}
+          <View style={styles.controls}>
+            <TouchableOpacity style={styles.controlBtn} onPress={pickImage} disabled={isAutoScanning}>
+              <Ionicons name="images" size={28} color={isAutoScanning ? "#475569" : "#fff"} />
+              <Text style={[styles.controlLabel, isAutoScanning && { color: '#475569' }]}>GALLERY</Text>
+            </TouchableOpacity>
 
-        <TouchableOpacity style={styles.controlBtn} onPress={loadScanHistory}>
-          <Ionicons name="time" size={28} color="#fff" />
-          <Text style={styles.controlLabel}>HISTORY</Text>
-        </TouchableOpacity>
-      </View>
+            {isAutoScanning ? (
+              <TouchableOpacity
+                style={[styles.captureBtn, { borderColor: '#ef4444' }]}
+                onPress={stopAutoScan}
+              >
+                <View style={[styles.captureInner, { backgroundColor: '#ef4444' }]} />
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                style={[styles.captureBtn, { width: 100, height: 100, borderRadius: 50, borderColor: '#6366f1' }]}
+                onPress={startAutoScan}
+              >
+                <View style={[styles.captureInner, { backgroundColor: '#6366f1', justifyContent: 'center', alignItems: 'center' }]}>
+                  <Ionicons name="scan" size={40} color="#fff" />
+                </View>
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity style={styles.controlBtn} onPress={loadScanHistory} disabled={isAutoScanning}>
+              <Ionicons name="time" size={28} color={isAutoScanning ? "#475569" : "#fff"} />
+              <Text style={[styles.controlLabel, isAutoScanning && { color: '#475569' }]}>HISTORY</Text>
+            </TouchableOpacity>
+          </View>
+        </>
+      )}
 
       {/* History Modal */}
       <Modal animationType="slide" transparent={true} visible={historyVisible} onRequestClose={() => setHistoryVisible(false)}>
@@ -586,6 +738,7 @@ const styles = StyleSheet.create({
   // Camera - Adjusted for Full Screen
   camera: { flex: 1 },
   cameraOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.3)', justifyContent: 'center', alignItems: 'center' },
+  radarCircle: { width: 200, height: 200, borderRadius: 100, backgroundColor: 'rgba(99, 102, 241, 0.3)', justifyContent: 'center', alignItems: 'center', borderWidth: 2, borderColor: 'rgba(255,255,255,0.5)', marginBottom: 20 },
 
   scanFrame: { width: 280, height: 280, position: 'relative', justifyContent: 'center', alignItems: 'center' },
   docFrame: { width: width * 0.85, height: height * 0.65, position: 'relative', justifyContent: 'center', alignItems: 'center' },
@@ -675,5 +828,18 @@ const styles = StyleSheet.create({
   historyItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 16, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
   historyThumb: { width: 48, height: 48, borderRadius: 12, backgroundColor: '#f1f5f9' },
   historyName: { fontSize: 16, fontWeight: '800', color: '#0f172a' },
-  historyDate: { fontSize: 12, color: '#94a3b8' }
+  historyDate: { fontSize: 12, color: '#94a3b8' },
+
+  // Success & Actions
+  successBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#f0fdf4', paddingVertical: 12, paddingHorizontal: 20, gap: 10, borderBottomWidth: 1, borderBottomColor: '#bbf7d0' },
+  successDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#22c55e' },
+  successText: { fontSize: 10, fontWeight: '900', color: '#15803d', letterSpacing: 1 },
+  confidenceBadge: { marginLeft: 'auto', backgroundColor: '#fff', paddingVertical: 4, paddingHorizontal: 10, borderRadius: 10, borderWidth: 1, borderColor: '#bbf7d0', alignItems: 'center' },
+  confidenceLabel: { fontSize: 8, color: '#15803d', fontWeight: 'bold' },
+  confidenceValue: { fontSize: 12, color: '#14532d', fontWeight: '900' },
+
+  actionRow: { flexDirection: 'row', padding: 20, gap: 12, backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
+  actionBtn: { flex: 1, borderRadius: 16, overflow: 'hidden', elevation: 2, shadowColor: '#000', shadowOpacity: 0.1, shadowRadius: 4, shadowOffset: { width: 0, height: 2 } },
+  actionGradient: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 14, gap: 8 },
+  actionText: { color: '#fff', fontWeight: 'bold', fontSize: 14 }
 });

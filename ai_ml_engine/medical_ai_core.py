@@ -76,6 +76,11 @@ class MedicalAICore:
         self.llm_available = self.local_llm.check_connection()
         self.system_initialized = True
         
+        print("-" * 50)
+        print("   DR. CURAVOX EXECUTIVE AI ENGINE (DAEMON)")
+        print(f"   Status: {'✅ ONLINE' if self.llm_available else '❌ OFFLINE'}")
+        print(f"   Core: Pure LLM (MedLlama2 + Qwen3-VL)")
+        print("-" * 50)
         logger.info("Dr. CuraVox AI Core (Pure LLM) initialized successfully")
 
     def process_voice_command_intent(self, command: str, user_id: str) -> Dict[str, Any]:

@@ -30,13 +30,10 @@
       },
       "package": "com.curavox.mobile",
       "permissions": [
-        "CAMERA",
-        "READ_EXTERNAL_STORAGE",
-        "WRITE_EXTERNAL_STORAGE",
-        "RECORD_AUDIO",
-        "READ_MEDIA_IMAGES",
-        "READ_MEDIA_VIDEO",
-        "READ_MEDIA_AUDIO"
+        "android.permission.CAMERA",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.RECORD_AUDIO"
       ],
       "usesCleartextTraffic": true,
       "statusBar": {
@@ -62,17 +59,10 @@
           "photosPermission": "Allow CuraVox to access your photos"
         }
       ],
-      [
-        "expo-media-library",
-        {
-          "photosPermission": "Allow CuraVox to access your photos.",
-          "savePhotosPermission": "Allow CuraVox to save photos.",
-          "isAccessMediaLocationEnabled": true
-        }
-      ],
       "expo-font",
       "expo-web-browser",
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      "@react-native-voice/voice"
     ],
     "experiments": {
       "typedRoutes": true
@@ -81,10 +71,10 @@
       "router": {
         "origin": false
       },
+      "EXPO_PUBLIC_BACKEND_URL": "https://7d2f-103-66-48-185.ngrok-free.app",
       "eas": {
-        "projectId": "your-project-id"
-      },
-      "EXPO_PUBLIC_BACKEND_URL": "https://b22ff61849fd.ngrok-free.app"
+        "projectId": "4487f1e5-4562-4bdd-8480-706e824e88d7"
+      }
     }
   }
 }

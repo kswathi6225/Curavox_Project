@@ -22,6 +22,9 @@ import shutil
 from PIL import Image
 import io
 import sys
+import json
+import re
+import ollama
 
 # Setup logging first so we catch startup errors
 logging.basicConfig(
@@ -138,6 +141,11 @@ class UserRegister(BaseModel):
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
+
+class CommandRequest(BaseModel):
+    command: str
+    currentScreen: Optional[str] = None
+    screenData: Optional[Dict[str, Any]] = None
 
 class UserProfile(BaseModel):
     firstName: Optional[str] = None
@@ -359,6 +367,84 @@ Dr. CuraVox: "I understand. A change in headache pattern can be significant.
 3. **Remedy**: You may take Paracetamol 650mg if tolerant, but please consult your physician if it persists."
 """
 
+@api_router.post("/parse-intent")
+async def parse_user_intent(request: CommandRequest, token: dict = Depends(get_current_user)):
+    try:
+        screen_context = request.currentScreen or "Unknown"
+        screen_data_str = json.dumps(request.screenData) if request.screenData else "None"
+            
+        prompt = f"""
+        You are a smart conversational agent for a medical app called CuraVox.
+        The user spoke the following command: "{request.command}"
+        
+        The user is currently on the screen: "{screen_context}"
+        Data currently visible on their screen: {screen_data_str}
+        
+        Your task is to understand what the user wants based on their command and current context.
+        Return a JSON response with the following structure exactly:
+        {{
+          "type": "ACTION" or "CONVERSATION",
+          "speechResponse": "The text you will speak out loud back to the user.",
+          "action": {{
+             "command": "ONE_OF_THE_ALLOWED_COMMANDS",
+             "parameters": {{ ... }}
+          }}
+        }}
+        
+        ALLOWED COMMANDS for "action.command":
+        - "NAVIGATE_SCANNER": Direct the user to the scanner (e.g., "open camera", "scan medicine").
+        - "NAVIGATE_HOME": Direct to home screen (e.g., "go home").
+        - "NAVIGATE_PROFILE": Direct to profile screen.
+        - "NAVIGATE_HISTORY": Direct to timeline history.
+        - "START_LIVE_SCAN": User wants to start capturing the medicine specifically.
+        - "OPEN_GALLERY": User wants to pick an image from their gallery.
+        - "UPDATE_PROFILE": User wants to edit their profile (e.g., "change my name to Alice", "update my phone to 1234").
+             Parameters allowed: "firstName", "lastName", "phoneNumber", "emergencyContact", "bloodGroup".
+        - "CHECK_INTERACTIONS": User says "check these", "analyze these medicines", "can I take these together?". Trigger analysis.
+        - "CLEAR_INTERACTION_LIST": User says "clear names", "start over", "empty selection".
+        - "ADD_MEDICINE_TO_CHECK": User wants to add a specific medicine by name (e.g., "add Aspirin", "include Tylenol").
+             Parameters: "medicineName".
+        - "READ_SCREEN": User asks you to read out what is on the screen again.
+        - "NONE": Use this if type is CONVERSATION.
+        
+        Rules:
+        1. If the user asks a medical question or chats, use type="CONVERSATION", set speechResponse to your helpful answer, and action.command="NONE".
+        2. If the user asks to DO something (navigate, update, scan), use type="ACTION", speechResponse to acknowledge (e.g. "Sure, updating your name."), and the correct command.
+        3. Keep the speechResponse brief, conversational and helpful.
+        RETURN ONLY VALID JSON. Do not return markdown blocks.
+        """
+        
+        if client_ai:
+            response = client_ai.models.generate_content(
+                model='gemini-2.0-flash-exp',
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json"
+                ),
+                contents=prompt
+            )
+            text = response.text
+        else:
+            # Fallback to Local Ollama
+            import ollama
+            response = ollama.chat(
+                model='medllama2', # or 'llama3'
+                messages=[{'role': 'user', 'content': prompt}],
+                format='json'
+            )
+            text = response['message']['content']
+        
+        import json
+        if '```json' in text:
+            text = text.split('```json')[1].split('```')[0].strip()
+        elif '```' in text:
+            text = text.split('```')[1].split('```')[0].strip()
+            
+        return JSONResponse({"intent": json.loads(text)})
+        
+    except Exception as e:
+        logger.error(f"Intent Parser failed: {str(e)}")
+        return JSONResponse({"intent": {"type": "ACTION", "action": {"command": "UNKNOWN"}}})
+
 async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
     """Analyze medicine image using Google GenAI SDK"""
     try:
@@ -366,17 +452,16 @@ async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
             # === LOCAL FALLBACK: OLLAMA (Vision) ===
             logger.info("⚠️ Gemini API Missing - Switching to Local AI (Ollama: qwen3-vl)")
             try:
-                import ollama
-                
                 # Convert image to bytes for Ollama
                 with open(image_path, 'rb') as f:
                     img_bytes = f.read()
 
                 prompt = """
-                Analyze this medicine.
-                Task: Identify and provide DETAILED clinical information.
+                You are a fast API that identifies medicine from images.
+                CRITICAL RULE: If the image is blurry, blank, or does NOT clearly show a medicine package, pill bottle, or prescription label, YOU MUST IMMEDIATELY return ONLY this exact JSON:
+                { "error": "No clear medicine found. Please try again.", "isNoMedicine": true }
                 
-                Return JSON in this EXACT format:
+                If it IS a clear medicine, provide DETAILED clinical information in this EXACT format:
                 {
                   "medicineName": "Name",
                   "strength": "e.g. 500mg",
@@ -419,12 +504,12 @@ async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
                 logger.info(f"AI Raw Response: {text[:200]}...") # Debug log
                 
                 # Robust JSON Extraction
-                import re
-                import json
-                
                 try:
                     # 1. Try pure JSON first
                     data = json.loads(text)
+                    
+                    if data.get("isNoMedicine"):
+                        return data
                     
                     # ENRICH SPEECH: Ensure FULL detailed explanation
                     speech = data.get("patientFriendlySpeech", "")
@@ -460,6 +545,10 @@ async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
                         json_match = re.search(r'\{.*\}', text, re.DOTALL)
                         if json_match:
                             data = json.loads(json_match.group(0))
+                            
+                            if data.get("isNoMedicine"):
+                                return data
+                                
                             # Re-run speech enrichment for regex-extracted JSON
                             speech = data.get("patientFriendlySpeech", "")
                             if len(speech) < 50 or True: # Force standard format for consistency
@@ -509,7 +598,11 @@ async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
         
         prompt = """
         You are an expert Pharmacist AI. Identify the medicine from this image with ABSOLUTE accuracy.
-        RETURN JSON FORMAT ONLY:
+        CRITICAL: If the image is extremely blurry, pitch black, or clearly does NOT contain a medicine label or pill, you MUST reject it.
+        If rejecting, return exactly this JSON:
+        { "error": "No clear medicine found. Please try again.", "isNoMedicine": true }
+        
+        Otherwise, RETURN JSON FORMAT ONLY:
         {
           "medicineName": "Full Name",
           "composition": "Generic/Active Ingredients",
@@ -534,7 +627,6 @@ async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
             contents=[prompt, img]
         )
         
-        import json
         text = response.text
         # Clean potential markdown
         if '```json' in text:
@@ -554,32 +646,176 @@ async def analyze_medicine_image(image_path: str) -> Dict[str, Any]:
             "warnings": []
         }
 
-async def check_drug_interactions(medicines: List[str]) -> Dict[str, Any]:
-    """Check drug interactions using Google GenAI SDK"""
+async def search_medicine_info(query: str) -> Dict[str, Any]:
+    """Search for medicine information by name using AI (Gemini or Ollama)"""
     try:
-        if not client_ai:
-             # SILENT FAILOVER
-             return {
-                 "hasInteraction": False,
-                 "severity": "None",
-                 "description": "AI Offline - Cannot check interactions.",
-                 "recommendation": "Consult a real doctor.",
-                 "details": []
-             }
-        
+        # Prompt enhancement for short queries (e.g., "Dolo" -> "Dolo 650")
         prompt = f"""
-        Task: DRUG INTERACTION SCREENING
-        Medicines: {', '.join(medicines)}
+        Identify clinical information for the medicine: {query}.
+        If the name is partial or short, find the most common variant (e.g. Dolo -> Dolo 650).
+        PROVIDE DETAILS IN JSON:
+        {{
+          "medicineName": "Full Official Name",
+          "composition": "Primary Active Ingredients",
+          "manufacturer": "Company Name (generic if unknown)",
+          "strength": "Standard Dosage Strength",
+          "category": "Medicine Category",
+          "uses": ["List of main uses"],
+          "sideEffects": ["Common side effects"],
+          "warnings": ["Critical warnings/contraindications"],
+          "dosageInstructions": "Typical usage advisory",
+          "patientFriendlySpeech": "A short, helpful summary for the user"
+        }}
+        """
+
+        if not client_ai:
+            # === LOCAL FALLBACK: OLLAMA (DeepSeek or MedLlama) ===
+            response = ollama.chat(
+                model='medllama2',
+                messages=[{'role': 'user', 'content': prompt}],
+                format='json'
+            )
+            content = response['message']['content']
+            return json.loads(content)
+
+        # === CLOUD: GEMINI ===
+        response = client_ai.models.generate_content(
+            model='gemini-2.0-flash-exp',
+            config=types.GenerateContentConfig(
+                system_instruction=MEDICAL_SYSTEM_PROMPT,
+                response_mime_type="application/json"
+            ),
+            contents=[prompt]
+        )
+        
+        text = response.text
+        # Cleanup markdown if AI returned it despite JSON config
+        if '```json' in text:
+            text = text.split('```json')[1].split('```')[0].strip()
+        elif '```' in text:
+            text = text.split('```')[1].split('```')[0].strip()
+            
+        return json.loads(text)
+
+    except Exception as e:
+        logger.error(f"❌ Medicine Search Error: {e}")
+        # Return a partial object so frontend doesn't crash
+        return {
+            "error": "Failed to fetch AI details",
+            "medicineName": query,
+            "composition": "Not Available",
+            "strength": "Not Available",
+            "uses": ["Consult a pharmacist"],
+            "patientFriendlySpeech": f"I couldn't find specific AI details for {query} right now, but you can add it manually."
+        }
+
+async def add_to_user_vault(user_id: str, medicine_data: Dict[str, Any]):
+    """Safely add a medicine to the user's vaults/medications with de-duplication"""
+    try:
+        # Check for duplication
+        name = medicine_data.get('medicineName', '').strip().lower()
+        strength = medicine_data.get('strength', '').strip().lower()
+        
+        if not name: return
+        
+        user = await db.users.find_one({"_id": ObjectId(user_id)})
+        current_meds = user.get('medications', [])
+        
+        # Deduplication logic: Check if name and strength match
+        # Medications in user profile might be strings or objects.
+        # We'll normalize to objects for the vault.
+        
+        duplicate_found = False
+        for med in current_meds:
+            if isinstance(med, str):
+                if med.lower() == name:
+                    duplicate_found = True
+                    break
+            elif isinstance(med, dict):
+                if med.get('name', '').lower() == name and med.get('strength', '').lower() == strength:
+                    duplicate_found = True
+                    break
+        
+        if duplicate_found:
+            logger.info(f"⏭️ Skipping duplicate medicine: {name} ({strength})")
+            return
+            
+        new_med = {
+            "name": medicine_data.get('medicineName'),
+            "strength": medicine_data.get('strength'),
+            "category": medicine_data.get('category'),
+            "addedAt": datetime.utcnow().isoformat()
+        }
+        
+        await db.users.update_one(
+            {"_id": ObjectId(user_id)},
+            {"$push": {"medications": new_med}}
+        )
+        logger.info(f"✅ Added {name} to user vault.")
+    except Exception as e:
+        logger.error(f"Vault sync error: {e}")
+
+async def check_drug_interactions(medicines: List[str]) -> Dict[str, Any]:
+    """Check drug interactions using Google GenAI SDK or Ollama fallback"""
+    try:
+        # 1. Enrich medicine names with full clinical details from AI
+        # This ensures the interaction check is based on composition, not just names
+        enriched_meds = []
+        for med in medicines:
+            try:
+                details = await search_medicine_info(med)
+                if not details.get('error'):
+                    enriched_text = f"{details.get('medicineName')} (Composition: {details.get('composition')})"
+                    enriched_meds.append(enriched_text)
+                else:
+                    enriched_meds.append(med)
+            except:
+                enriched_meds.append(med)
+
+        prompt = f"""
+        Task: CLINICAL DRUG INTERACTION SCREENING
+        Detailed Medicines: {', '.join(enriched_meds)}
+        
+        Compare these medicines based on verified clinical pharmacology and peer-reviewed drug databases (e.g., Lexicomp, Micromedex).
+        
+        CRITICAL ACCURACY RULES:
+        1. DEFAULT TO 'None/Low' severity if there is no major, well-documented clinical interaction.
+        2. DO NOT hallucinate CYP enzyme inhibition or induction (e.g., Metformin DOES NOT inhibit CYP2C9).
+        3. Metformin is renally eliminated unchanged; Cetirizine has minimal CYP metabolism. They are generally considered SAFE together.
+        4. Provide a 'hasInteraction': false response if the drugs are safe together.
+        5. If 'None' or 'Low' severity, ensure the description is non-alarmist and explains why they are safe (e.g., 'primary renal elimination, no significant overlap').
+        
         Return JSON:
         {{
           "hasInteraction": true/false,
           "severity": "High/Medium/Low/None",
-          "description": "Clinical explanation",
-          "recommendation": "Clinical advice",
-          "details": ["Detail 1", "Detail 2"]
+          "description": "Evidence-based clinical explanation.",
+          "recommendation": "Safety advice for the patient",
+          "details": ["Specific ingredient conflict 1", "Conflict 2"]
         }}
         """
+
+        if not client_ai:
+             # === LOCAL FALLBACK: OLLAMA (MedLlama) ===
+             logger.info("⚠️ Gemini API Missing - Checking Interactions via Ollama")
+             try:
+                 response = ollama.chat(
+                    model='medllama2',
+                    messages=[{'role': 'user', 'content': prompt}],
+                    format='json'
+                 )
+                 content = response['message']['content']
+                 return json.loads(content)
+             except Exception as e:
+                 logger.error(f"Ollama Interaction Error: {e}")
+                 return {
+                     "hasInteraction": False,
+                     "severity": "Unknown",
+                     "description": "AI Offline - Could not verify interactions locally.",
+                     "recommendation": "Consult a pharmacist immediately before taking these together."
+                 }
         
+        # === CLOUD: GEMINI ===
         response = client_ai.models.generate_content(
             model='gemini-2.0-flash-exp',
             config=types.GenerateContentConfig(
@@ -589,7 +825,6 @@ async def check_drug_interactions(medicines: List[str]) -> Dict[str, Any]:
             contents=prompt
         )
         
-        import json
         text = response.text
         # Clean potential markdown
         if '```json' in text:
@@ -601,7 +836,12 @@ async def check_drug_interactions(medicines: List[str]) -> Dict[str, Any]:
         
     except Exception as e:
         logger.error(f"Interaction check error: {str(e)}")
-        return {"error": f"Error checking interactions: {str(e)}"}
+        return {
+            "error": f"Error checking interactions: {str(e)}",
+            "hasInteraction": False,
+            "severity": "Error",
+            "description": "We encountered an error while analyzing these medicines."
+        }
 
 # ===================== AUTH ROUTES =====================
 
@@ -808,6 +1048,10 @@ async def scan_medicine(
         # Analyze with Gemini
         analysis_result = await analyze_medicine_image(str(file_path))
         
+        # AUTO-SAVE TO USER VAULT (NEW)
+        if not analysis_result.get('error') and not analysis_result.get('isNoMedicine'):
+            await add_to_user_vault(str(current_user['_id']), analysis_result)
+
         # Convert image to base64 for storage
         with open(file_path, 'rb') as f:
             image_data = f.read()
@@ -881,6 +1125,9 @@ async def manual_add_medicine(
             "createdAt": datetime.utcnow()
         }
         
+        # AUTO-SAVE TO USER VAULT (NEW SYNC)
+        await add_to_user_vault(str(current_user['_id']), manual_analysis)
+
         result = await db.scans.insert_one(scan_doc)
         
         return {
@@ -1218,6 +1465,29 @@ async def chat_with_doctor_audio(
     except Exception as e:
         logger.error(f"Audio Chat error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Audio processing failed: {str(e)}")
+
+# ===================== MEDICINE SEARCH ROUTES =====================
+
+@api_router.get("/medicine/search")
+async def medicine_search(
+    query: str,
+    save: bool = False,
+    current_user = Depends(get_current_user)
+):
+    """Search for medicine details and optionally save to vault"""
+    try:
+        details = await search_medicine_info(query)
+        
+        if save and not details.get('error'):
+            await add_to_user_vault(str(current_user['_id']), details)
+            
+        return {
+            "success": True,
+            "details": details
+        }
+    except Exception as e:
+        logger.error(f"Medicine search error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 # ===================== AI INTERACTION ROUTES =====================
 

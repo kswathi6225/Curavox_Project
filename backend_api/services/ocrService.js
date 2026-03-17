@@ -71,7 +71,9 @@ const processImageWithOCR = async (imagePath, options = {}) => {
 
       // Prompt matching Mobile App's server.py
       const prompt = `
-             You are an expert medical assistant. Analyze the provided image of a medicine label and extract the following information in JSON format:
+             CRITICAL INSTRUCTION: If the image is a random environment, a face, blurry, or if absolutely NO medicine label/pill bottle/prescription is visible in the image, you MUST instantly output exactly this JSON and nothing else: {"error": "NO_MEDICINE_DETECTED", "isNoMedicine": true}
+
+             Otherwise, you are an expert medical assistant. Analyze the provided image of a clear medicine label and extract the following information in strict JSON format:
              {
                  "medicineName": "Name of the medicine",
                  "composition": "Active ingredients",
@@ -94,7 +96,7 @@ const processImageWithOCR = async (imagePath, options = {}) => {
                      "expiryDate": "e.g. 12/2025 or 'Not Visible'"
                  },
                  "patientFriendlySpeech": "A spoken summary for the patient",
-                 "doctor_insight": "A detailed clinical summary of the medicine, its class, and mechanism of action.",
+                 "doctor_insight": "A detailed clinical summary of the medicine.",
                  "confidence": 0.9
              }
              `;
@@ -138,6 +140,25 @@ const processImageWithOCR = async (imagePath, options = {}) => {
                 console.error("Failed to parse extracted JSON block");
               }
             }
+          }
+
+          // If the AI explicitly rejected the image as 'No Medicine'
+          if (responseData && (responseData.error === "NO_MEDICINE_DETECTED" || responseData.isNoMedicine)) {
+            resolve({
+              text: "No medicine clearly visible.",
+              confidence: 0,
+              language: 'eng',
+              processingTime: Date.now() - startTime,
+              engine: 'qwen3-vl:8b',
+              engineVersion: 'Ollama',
+              medicineName: "Unknown",
+              processedImagePath: imagePath,
+              aiAnalysis: {
+                error: "No medicine clearly visible.",
+                isNoMedicine: true
+              }
+            });
+            return;
           }
 
           // If we have data, resolve it

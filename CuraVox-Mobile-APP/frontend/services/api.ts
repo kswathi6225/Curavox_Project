@@ -11,7 +11,6 @@ const api = axios.create({
   },
 });
 
-// Add auth token to requests
 api.interceptors.request.use(async (config) => {
   const token = await AsyncStorage.getItem('authToken');
   if (token) {
@@ -19,6 +18,26 @@ api.interceptors.request.use(async (config) => {
   }
   return config;
 });
+
+api.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    if (error.response && error.response.status === 401) {
+      // Token expired or invalid
+      await AsyncStorage.removeItem('authToken');
+      // The auth context or router should ideally pick this up, but clearing storage prevents loops
+      console.warn("401 Unauthorized - Token Cleared");
+
+      try {
+        const { router } = require('expo-router');
+        router.replace('/(auth)/login');
+      } catch (e) {
+        console.warn("Could not redirect to login", e);
+      }
+    }
+    return Promise.reject(error);
+  }
+);
 
 export const authService = {
   register: async (data: { firstName: string; lastName: string; email: string; password: string }) => {
@@ -159,6 +178,13 @@ export const scanService = {
 export const aiService = {
   checkInteractions: async (medicines: string[]) => {
     const response = await api.post('/ai/interaction-check', { medicines });
+    return response.data;
+  },
+
+  searchMedicine: async (query: string, save: boolean = false) => {
+    const response = await api.get('/medicine/search', {
+      params: { query, save }
+    });
     return response.data;
   },
 };
