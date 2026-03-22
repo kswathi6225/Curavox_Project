@@ -7,7 +7,39 @@
 A comprehensive, voice-enabled Medical AI Assistant designed for accessibility. It uses a **Hybrid AI Architecture** (Google Gemini + Local LLaMA/Tesseract) to identify medicines from images, provide detailed clinical insights, and check for drug interactions.
 
 ---
+---
 
+## 👩‍💻 Contributors
+
+| Contributor | Role |
+|---|---|
+| **K Swathi** ([@kswathi6225](https://github.com/kswathi6225)) | NLP Pipeline, Prompt Engineering, Voice I/O, Context Engineering |
+| Kayamsaikrishna | Backend Architecture, Frontend, AI Integration |
+
+---
+
+## 🧠 LLM & AI Details 
+
+### Prompt Framework
+- Structured system prompts with medical context injection — role-defined prompts instructing the LLM to act as a clinical assistant with specific output format constraints
+- Prompts include patient context, conversation history, and extracted OCR text to maximize response accuracy
+- Iterated on prompt strategies to reduce hallucinations in drug-interaction detection
+
+### Context Engineering
+- Full conversation history retrieved from MongoDB and injected into each LLM call
+- Session-scoped memory — each user's medical records and past interactions are passed as context to maintain continuity across conversations
+- Designed context window management to avoid token overflow while preserving relevant history
+
+### Tools Integration
+- **Google Gemini 2.5 Flash** — primary cloud LLM for medicine analysis and clinical reasoning
+- **LLaMA (Hugging Face / PyTorch)** — local fallback model for offline/privacy-focused inference
+- **Tesseract.js** — OCR tool integrated into the pipeline for prescription text extraction
+- **spaCy / NLTK** — NLP libraries for medical entity recognition and drug name extraction
+
+### Model Routing & Evaluations
+- Dynamic routing logic selects between Gemini (cloud) and LLaMA (local) based on connectivity and latency
+- Evaluated prompt outputs by testing drug-interaction accuracy against known medical datasets
+- Measured entity extraction precision iteratively — refining NLP pipeline based on failure cases
 ## 🚀 Features
 
 *   **Hybrid AI Brain**:
